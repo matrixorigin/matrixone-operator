@@ -451,6 +451,8 @@ func TestAggregateUDFWorkerCapabilityRequiresCNUUIDFence(t *testing.T) {
 		},
 		Spec: corev1.PodSpec{Subdomain: "cn-headless"},
 	}
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Now().Add(-time.Minute))}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: v1alpha1.ContainerMain, State: running}, {Name: v1alpha1.ContainerUDFWorker, State: running}}
 	observation := v1alpha1.UDFWorkerPodStatus{
 		PodUID:     string(pod.UID),
 		CNUUID:     v1alpha1.GetCNPodUUID(&pod),
@@ -463,10 +465,32 @@ func TestAggregateUDFWorkerCapabilityRequiresCNUUIDFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pod.Annotations = map[string]string{v1alpha1.UDFWorkerStatusAnno: string(raw)}
-	ready, count, _, _ := aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
-	if !ready || count != 1 {
-		t.Fatalf("valid capability was rejected: ready=%v count=%d", ready, count)
+	pod.Annotations = map[string]string{v1alpha1.UDFWorkerStatusAnno: string(raw), v1alpha1.UDFWorkerGenerationAnno: observation.Generation}
+	got := aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
+	if !got.ready || got.count != 1 {
+		t.Fatalf("valid capability was rejected: ready=%v count=%d", got.ready, got.count)
+	}
+
+	var recorded v1alpha1.UDFWorkerPodStatus
+	if err := json.Unmarshal(raw, &recorded); err != nil {
+		t.Fatal(err)
+	}
+	if !got.expires.Equal(recorded.ObservedAt.Add(udfWorkerStatusMaxAge)) {
+		t.Fatalf("expiry = %v", got.expires)
+	}
+	replacing := pod.DeepCopy()
+	replacing.DeletionTimestamp = &observation.ObservedAt
+	pending := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new"}}
+	if result := aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{*replacing, pending}); result.ready || result.count != 0 {
+		t.Fatalf("terminating worker counted: %+v", result)
+	}
+	if result := aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod, pending}); result.ready {
+		t.Fatalf("unobserved surge ignored: %+v", result)
+	}
+	restarting := pod.DeepCopy()
+	restarting.Status.ContainerStatuses[1].State.Running.StartedAt = observation.ObservedAt
+	if result := aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{*restarting}); result.ready || result.count != 0 {
+		t.Fatalf("previous process counted: %+v", result)
 	}
 
 	observation.CNUUID = "forged-cn"
@@ -475,9 +499,9 @@ func TestAggregateUDFWorkerCapabilityRequiresCNUUIDFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod.Annotations[v1alpha1.UDFWorkerStatusAnno] = string(raw)
-	ready, count, _, _ = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
-	if ready || count != 0 {
-		t.Fatalf("forged CN identity was accepted: ready=%v count=%d", ready, count)
+	got = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
+	if got.ready || got.count != 0 {
+		t.Fatalf("forged CN identity was accepted: ready=%v count=%d", got.ready, got.count)
 	}
 
 	observation.CNUUID = v1alpha1.GetCNPodUUID(&pod)
@@ -487,9 +511,9 @@ func TestAggregateUDFWorkerCapabilityRequiresCNUUIDFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod.Annotations[v1alpha1.UDFWorkerStatusAnno] = string(raw)
-	ready, count, reason, _ := aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
-	if ready || count != 0 || reason != v1alpha1.UDFWorkerStatusErrorStale {
-		t.Fatalf("stale capability was accepted: ready=%v count=%d reason=%q", ready, count, reason)
+	got = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
+	if got.ready || got.count != 0 || got.reason != v1alpha1.UDFWorkerStatusErrorStale {
+		t.Fatalf("stale capability was accepted: ready=%v count=%d reason=%q", got.ready, got.count, got.reason)
 	}
 
 	observation.ObservedAt = metav1.Now()
@@ -499,9 +523,9 @@ func TestAggregateUDFWorkerCapabilityRequiresCNUUIDFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod.Annotations[v1alpha1.UDFWorkerStatusAnno] = string(raw)
-	ready, count, reason, _ = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
-	if ready || count != 0 || reason != v1alpha1.UDFWorkerStatusErrorInvalid {
-		t.Fatalf("oversized capability was accepted: ready=%v count=%d reason=%q", ready, count, reason)
+	got = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
+	if got.ready || got.count != 0 || got.reason != v1alpha1.UDFWorkerStatusErrorInvalid {
+		t.Fatalf("oversized capability was accepted: ready=%v count=%d reason=%q", got.ready, got.count, got.reason)
 	}
 
 	observation.Reason = ""
@@ -511,15 +535,15 @@ func TestAggregateUDFWorkerCapabilityRequiresCNUUIDFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod.Annotations[v1alpha1.UDFWorkerStatusAnno] = string(raw)
-	ready, count, reason, _ = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
-	if ready || count != 0 || reason != v1alpha1.UDFWorkerStatusErrorInvalid {
-		t.Fatalf("unknown error class was accepted: ready=%v count=%d reason=%q", ready, count, reason)
+	got = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
+	if got.ready || got.count != 0 || got.reason != v1alpha1.UDFWorkerStatusErrorInvalid {
+		t.Fatalf("unknown error class was accepted: ready=%v count=%d reason=%q", got.ready, got.count, got.reason)
 	}
 
 	pod.Annotations[v1alpha1.UDFWorkerStatusAnno] = strings.Repeat("x", v1alpha1.UDFWorkerStatusMaxAnnotationBytes+1)
-	ready, count, reason, _ = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
-	if ready || count != 0 || reason != v1alpha1.UDFWorkerStatusErrorInvalid {
-		t.Fatalf("oversized raw annotation was accepted: ready=%v count=%d reason=%q", ready, count, reason)
+	got = aggregateUDFWorkerCapability(policy, generation, 1, []corev1.Pod{pod})
+	if got.ready || got.count != 0 || got.reason != v1alpha1.UDFWorkerStatusErrorInvalid {
+		t.Fatalf("oversized raw annotation was accepted: ready=%v count=%d reason=%q", got.ready, got.count, got.reason)
 	}
 }
 
@@ -544,10 +568,10 @@ func TestAggregateUDFWorkerCapabilityDoesNotReportReadyWorkersWhenScaleToZero(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	pod.Annotations = map[string]string{v1alpha1.UDFWorkerStatusAnno: string(raw)}
-	ready, count, reason, _ := aggregateUDFWorkerCapability(policy, observation.Generation, 0, []corev1.Pod{pod})
-	if ready || count != 0 || reason != "NoWorkersDesired" {
-		t.Fatalf("scale-to-zero capability = ready=%v count=%d reason=%q, want false/0/NoWorkersDesired", ready, count, reason)
+	pod.Annotations = map[string]string{v1alpha1.UDFWorkerStatusAnno: string(raw), v1alpha1.UDFWorkerGenerationAnno: observation.Generation}
+	got := aggregateUDFWorkerCapability(policy, observation.Generation, 0, []corev1.Pod{pod})
+	if got.ready || got.count != 0 || got.reason != "NoWorkersDesired" {
+		t.Fatalf("scale-to-zero capability = ready=%v count=%d reason=%q, want false/0/NoWorkersDesired", got.ready, got.count, got.reason)
 	}
 }
 
