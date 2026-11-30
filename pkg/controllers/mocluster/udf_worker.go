@@ -19,6 +19,7 @@ import (
 	"sort"
 
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -207,30 +208,7 @@ func findUDFWorkerCondition(conditions []metav1.Condition, typ string) *metav1.C
 }
 
 func setClusterUDFWorkerCondition(mo *v1alpha1.MatrixOneCluster, status *v1alpha1.UDFWorkerStatus, typ string, state metav1.ConditionStatus, reason, message string) {
-	for i := range status.Conditions {
-		if status.Conditions[i].Type != typ {
-			continue
-		}
-		if status.Conditions[i].Status == state && status.Conditions[i].Reason == reason && status.Conditions[i].Message == message &&
-			status.Conditions[i].ObservedGeneration == mo.Generation {
-			return
-		}
-		status.Conditions[i] = metav1.Condition{
-			Type:               typ,
-			Status:             state,
-			Reason:             reason,
-			Message:            message,
-			ObservedGeneration: mo.Generation,
-			LastTransitionTime: metav1.Now(),
-		}
-		return
-	}
-	status.Conditions = append(status.Conditions, metav1.Condition{
-		Type:               typ,
-		Status:             state,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: mo.Generation,
-		LastTransitionTime: metav1.Now(),
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: typ, Status: state, Reason: reason, Message: message, ObservedGeneration: mo.Generation,
 	})
 }

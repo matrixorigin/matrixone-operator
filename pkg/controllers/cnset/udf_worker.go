@@ -25,6 +25,7 @@ import (
 	kruisev1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -485,30 +486,7 @@ func authoritativeUDFWorkerContainer(policy *v1alpha1.UDFWorkerPolicy) corev1.Co
 }
 
 func setUDFWorkerCondition(cn *v1alpha1.CNSet, status *v1alpha1.UDFWorkerStatus, typ string, state metav1.ConditionStatus, reason, message string) {
-	for i := range status.Conditions {
-		if status.Conditions[i].Type != typ {
-			continue
-		}
-		if status.Conditions[i].Status == state && status.Conditions[i].Reason == reason && status.Conditions[i].Message == message &&
-			status.Conditions[i].ObservedGeneration == cn.Generation {
-			return
-		}
-		status.Conditions[i] = metav1.Condition{
-			Type:               typ,
-			Status:             state,
-			Reason:             reason,
-			Message:            message,
-			ObservedGeneration: cn.Generation,
-			LastTransitionTime: metav1.Now(),
-		}
-		return
-	}
-	status.Conditions = append(status.Conditions, metav1.Condition{
-		Type:               typ,
-		Status:             state,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: cn.Generation,
-		LastTransitionTime: metav1.Now(),
+	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+		Type: typ, Status: state, Reason: reason, Message: message, ObservedGeneration: cn.Generation,
 	})
 }
