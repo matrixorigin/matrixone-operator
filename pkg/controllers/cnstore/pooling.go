@@ -41,18 +41,14 @@ func (c *withCNSet) poolingCNReconcile(ctx *recon.Context[*corev1.Pod]) error {
 
 	switch pod.Labels[v1alpha1.CNPodPhaseLabel] {
 	case v1alpha1.CNPodPhaseDraining:
-		// Python-enabled Pods cannot be returned to Idle. The CN process,
-		// Gateway ledger and worker heap share this Pod and would otherwise
-		// cross the next claim owner. Keep this check before the legacy
-		// ReclaimedAt fast path, which historically returned old Pods to Idle.
-		if c.pythonUDFEnabled(pod) {
-			ctx.Log.Info("evict Python-enabled CN Pod instead of pooling it")
-			return evictPoolPodGracefully(ctx, pod)
-		}
 		// recycle the pod
 		timeStr, ok := pod.Annotations[common.ReclaimedAt]
 		if !ok {
-			// legacy pod, simply return it to the pool
+			// Legacy Pods have no drain start time. A paired worker still
+			// requires Pod replacement before another claim can bind it.
+			if c.pythonUDFEnabled(pod) {
+				return evictPoolPodGracefully(ctx, pod)
+			}
 			return c.patchPhase(ctx, v1alpha1.CNPodPhaseIdle)
 		}
 		parsed, err := time.Parse(time.RFC3339, timeStr)
@@ -75,8 +71,8 @@ func (c *withCNSet) poolingCNReconcile(ctx *recon.Context[*corev1.Pod]) error {
 			return errors.WrapPrefix(err, "error get store connection count", 0)
 		}
 		if storeConnection.IsSafeToReclaim() {
-			if _, ok := pod.Annotations[v1alpha1.DeleteOnReclaimAnno]; ok {
-				ctx.Log.Info("evict pod since deleteOnReclaim is set")
+			if _, mustDelete := pod.Annotations[v1alpha1.DeleteOnReclaimAnno]; mustDelete || c.pythonUDFEnabled(pod) {
+				ctx.Log.Info("replace drained Pod before reuse")
 				return evictPoolPodGracefully(ctx, pod)
 			}
 			// #3971: do not reuse direct pod
