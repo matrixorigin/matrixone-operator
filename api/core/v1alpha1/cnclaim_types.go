@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type CNClaimPhase string
@@ -97,6 +98,10 @@ type CNStoreStatus struct {
 	PodName string `json:"string,omitempty"`
 	// BoundTime is the time when the CN is bound
 	BoundTime *metav1.Time `json:"boundTime,omitempty"`
+	// VerifiedPodUID identifies the Pod whose main container passed the SQL handshake.
+	VerifiedPodUID types.UID `json:"verifiedPodUID,omitempty"`
+	// VerifiedContainerID is the runtime ID of that main container.
+	VerifiedContainerID string `json:"verifiedContainerID,omitempty"`
 }
 
 type MigrateStatus struct {

@@ -680,6 +680,8 @@ _Appears in:_
 | `labels` _[CNLabel](#cnlabel) array_ |  |  |  |
 | `string` _string_ | PodName is the CN PodName |  |  |
 | `boundTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.22/#time-v1-meta)_ | BoundTime is the time when the CN is bound |  |  |
+| `verifiedPodUID` _[UID](#uid)_ | VerifiedPodUID identifies the Pod whose main container passed the SQL handshake. |  |  |
+| `verifiedContainerID` _string_ | VerifiedContainerID is the runtime ID of that main container. |  |  |
 
 
 #### CertificateRef

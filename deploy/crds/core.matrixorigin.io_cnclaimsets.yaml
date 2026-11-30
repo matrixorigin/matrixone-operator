@@ -272,6 +272,14 @@ spec:
                         string:
                           description: PodName is the CN PodName
                           type: string
+                        verifiedContainerID:
+                          description: VerifiedContainerID is the runtime ID of that
+                            main container.
+                          type: string
+                        verifiedPodUID:
+                          description: VerifiedPodUID identifies the Pod whose main
+                            container passed the SQL handshake.
+                          type: string
                         workState:
                           format: int32
                           type: integer
