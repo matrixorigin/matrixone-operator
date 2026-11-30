@@ -5,8 +5,8 @@ This records the stage authorized by the project owner for implementation and
 review; it is not production isolation approval. The broader architecture remains
 subject to its Runtime, Catalog, CNPool and security rollout gates.
 
-Depends on [MatrixOne PR #29152](https://github.com/matrixorigin/matrixone/pull/29152).
-Related to [MatrixOne issue #28132](https://github.com/matrixorigin/matrixone/issues/28132).
+MatrixOne merged the runtime in [PR #29152](https://github.com/matrixorigin/matrixone/pull/29152).
+[Operator issue #629](https://github.com/matrixorigin/matrixone-operator/issues/629) tracks deployment support.
 
 ## Problem and decision
 
@@ -159,13 +159,42 @@ a successful concurrency benchmark. A barrier-based four-slot test proved fifth
 request rejection and recovery after releasing the slots. Roughly 51 seconds for
 an individual million-row query is an observation, not a production SLA.
 
-The test runtime image is CI-compatible rather than the official production
-image. Later MO revisions require semantic evidence reconciliation. Multi-node
+The kind run used a CI-built runtime image. Multi-node
 failure, explicit OOM/eviction, long-running ledger capacity, external/pool
 workers, sandbox and authenticated transport remain outside this test claim.
 Do not mark this stage as production-ready solely because its functional tests
-pass. Keep the dependency PR and matching distributable-image validation visible
-before merging or enabling this integration.
+pass.
+
+### Validation against the merged runtime
+
+On 2026-11-30 the Operator was installed from the packaged Helm chart on an
+isolated single-node K3s v1.32.8 cluster with OpenKruise v1.8.3 and MinIO.
+The CN image was `matrixorigin/matrixone:nightly-3d3f579e` (registry digest
+`sha256:4d349acc94b56a4714540b1fe628d50abb5a0d500f7f48a4cd4093e70bfa6422`).
+The worker was built from the Dockerfile and locked requirements at the same
+MatrixOne commit. The example sets the semantic version used by admission
+for this nightly tag and enables CN store draining for rolling updates. Publish the worker image to an accessible registry
+and substitute its digest before using the example.
+
+- The final runtime passed all 15 SQL scripts and 353 checks directly against
+  each of two operator-managed CNs. Disabling and re-enabling Python preserved
+  the function ID, active revision and result. Each CN reported a ready handshake.
+- Stopping one worker in place closed the Python route until a new handshake.
+  Suppressing status updates from one CN reduced the CNSet's ready worker
+  count from two to one. Releasing the test restriction restored readiness.
+- A reclaimed Python CN remained in the draining phase during its configured
+  delay. The next claim bound a different Pod UID. Changing the pool worker
+  policy retired the previous CNSet revision and routed a new claim to the new
+  revision.
+- The network probe verified TCP, Gossip UDP and worker loopback behavior
+  across platform policy installation, migration and removal.
+
+During a CN replacement, account creation in the snapshot/restore BVT briefly
+sent a query RPC to a retired CN after the new workers reported ready. For
+post-rollout validation, compare `SHOW BACKEND SERVERS` on each CN with the
+live CN Pod addresses and exercise account DDL before running the full suite.
+The worker route condition reports the Python handshake on current Pods.
+MatrixOne maintains the membership used for cluster-wide SQL separately.
 
 ## Design review record
 
