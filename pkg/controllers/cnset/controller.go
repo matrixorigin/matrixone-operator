@@ -26,7 +26,9 @@ import (
 	"github.com/openkruise/kruise-api/apps/pub"
 	kruisev1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
 	kruise "github.com/openkruise/kruise-api/apps/v1beta1"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/pointer"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/go-errors/errors"
 	recon "github.com/matrixorigin/controller-runtime/pkg/reconciler"
@@ -59,7 +61,17 @@ const (
 	cloneSetForceSpecifiedDelete = "apps.kruise.io/force-specified-delete"
 )
 
-type Actor struct{}
+type Actor struct {
+	expiryQueue workqueue.DelayingInterface
+}
+
+// The controller initializes sources before starting its reconcile workers.
+// Reuse its delaying queue so a silent CNStore cannot leave a Ready observation
+// published indefinitely. The controller owns deduplication and shutdown.
+func (c *Actor) startExpiryWatch(_ context.Context, _ handler.EventHandler, q workqueue.RateLimitingInterface, _ ...predicate.Predicate) error {
+	c.expiryQueue = q
+	return nil
+}
 
 var _ recon.Actor[*v1alpha1.CNSet] = &Actor{}
 
@@ -185,7 +197,10 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 	if err != nil {
 		return nil, errors.WrapPrefix(err, "check UDF worker config", 0)
 	}
-	syncUDFWorkerStatusWithPods(cn, cs, podList.Items, configReady)
+	expires := syncUDFWorkerStatusWithPods(cn, cs, podList.Items, configReady)
+	if !expires.IsZero() {
+		c.expiryQueue.AddAfter(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cn)}, time.Until(expires))
+	}
 	// sync status from cloneset
 	if cs.Status.ReadyReplicas >= cn.Spec.Replicas {
 		setReady(cn)
@@ -459,7 +474,8 @@ func (c *Actor) Create(ctx *recon.Context[*v1alpha1.CNSet]) error {
 func (c *Actor) Reconcile(mgr manager.Manager) error {
 	err := recon.Setup[*v1alpha1.CNSet](&v1alpha1.CNSet{}, "cnset", mgr, c,
 		recon.WithBuildFn(func(b *builder.Builder) {
-			b.Owns(&kruisev1alpha1.CloneSet{}).
+			b.WatchesRawSource(source.Func(c.startExpiryWatch), &handler.EnqueueRequestForObject{}).
+				Owns(&kruisev1alpha1.CloneSet{}).
 				Owns(&corev1.Service{}).
 				Owns(&networkingv1.NetworkPolicy{}).
 				Watches(&kruise.StatefulSet{}, handler.EnqueueRequestsFromMapFunc(requestsForLogSetStatefulSet(mgr.GetClient())),

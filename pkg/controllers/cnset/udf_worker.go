@@ -230,7 +230,7 @@ func syncUDFWorkerStatus(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet, config
 	syncUDFWorkerStatusWithPods(cn, cs, nil, configReady)
 }
 
-func syncUDFWorkerStatusWithPods(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet, pods []corev1.Pod, configReady bool) {
+func syncUDFWorkerStatusWithPods(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet, pods []corev1.Pod, configReady bool) time.Time {
 	policy := cn.Spec.UDFWorker
 	status := &cn.Status.UDFWorker
 	status.Topology = policy.EffectiveTopology()
@@ -244,7 +244,7 @@ func syncUDFWorkerStatusWithPods(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet
 			"Disabled", "Python UDF worker is disabled")
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionProvisioned, metav1.ConditionFalse,
 			"Disabled", "no Python UDF worker is rendered")
-		return
+		return time.Time{}
 	}
 
 	status.Conditions = retainUDFWorkerConditions(status.Conditions, true)
@@ -257,14 +257,7 @@ func syncUDFWorkerStatusWithPods(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet
 	status.DesiredWorkers = cn.Spec.Replicas
 	provisioned := false
 	if cs != nil {
-		// The current same-Pod implementation has one worker container per CN
-		// Pod. CloneSet readiness therefore gives a bounded aggregate count
-		// without inventing a separate WorkerSet or endpoint registry.
-		status.ReadyWorkers = cs.Status.ReadyReplicas
 		provisioned = hasAuthoritativeUDFWorker(policy, cs)
-	}
-	if !provisioned {
-		status.ReadyWorkers = 0
 	}
 	setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionEnabled, metav1.ConditionTrue,
 		"PolicyAccepted", "current paired same-Pod policy is accepted")
@@ -286,22 +279,16 @@ func syncUDFWorkerStatusWithPods(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionClientConfigReady, metav1.ConditionFalse,
 			"ConfigNotReady", "the CN client ConfigMap is not yet referenced by the CN Pod template")
 	}
-	capabilityReady, capabilityReadyWorkers, capabilityReason, capabilityMessage := aggregateUDFWorkerCapability(policy, status.Generation, status.DesiredWorkers, pods)
-	if pods == nil {
-		capabilityReady = false
-		capabilityReason = "RuntimeStatusBridgeUnavailable"
-		capabilityMessage = "the MO CN query status bridge has not reported a per-Pod capability handshake"
-	} else {
-		status.ReadyWorkers = capabilityReadyWorkers
-	}
-	if capabilityReady {
+	capability := aggregateUDFWorkerCapability(policy, status.Generation, status.DesiredWorkers, pods)
+	status.ReadyWorkers = capability.count
+	if capability.ready {
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionCapabilityReady, metav1.ConditionTrue,
-			"CapabilityHandshakeReady", capabilityMessage)
+			"CapabilityHandshakeReady", capability.message)
 	} else {
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionCapabilityReady, metav1.ConditionFalse,
-			capabilityReason, capabilityMessage)
+			capability.reason, capability.message)
 	}
-	routeReady := capabilityReady && configReady && provisioned
+	routeReady := capability.ready && configReady && provisioned
 	if routeReady {
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionRouteReady, metav1.ConditionTrue,
 			"CapabilityHandshakeReady", "all current CN-local Python capability handshakes are ready")
@@ -311,28 +298,41 @@ func syncUDFWorkerStatusWithPods(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionRouteReady, metav1.ConditionFalse,
 			"CapabilityNotReady", "Python route remains closed until configuration and every CN-local Gateway handshake are observed")
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionDegraded, metav1.ConditionTrue,
-			capabilityReason, "ordinary CN readiness is independent of the Python capability condition")
+			capability.reason, "ordinary CN readiness is independent of the Python capability condition")
 	}
 	setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionDraining, metav1.ConditionFalse,
 		"NoDrainRequested", "the CNSet is not draining its Python UDF worker")
+	return capability.expires
 }
 
-func aggregateUDFWorkerCapability(policy *v1alpha1.UDFWorkerPolicy, generation string, desiredWorkers int32, pods []corev1.Pod) (bool, int32, string, string) {
+type workerCapability struct {
+	ready           bool
+	count           int32
+	reason, message string
+	expires         time.Time
+}
+
+func aggregateUDFWorkerCapability(policy *v1alpha1.UDFWorkerPolicy, generation string, desiredWorkers int32, pods []corev1.Pod) workerCapability {
 	if policy == nil || !policy.Enabled {
-		return false, 0, "Disabled", "Python UDF worker is disabled"
+		return workerCapability{reason: "Disabled", message: "Python UDF worker is disabled"}
 	}
 	if desiredWorkers <= 0 {
-		return false, 0, "NoWorkersDesired", "the CNSet does not currently desire a Python UDF worker Pod"
+		return workerCapability{reason: "NoWorkersDesired", message: "the CNSet does not currently desire a Python UDF worker Pod"}
 	}
 	if len(pods) == 0 {
-		return false, 0, "NoWorkerPods", "no CN Pod has reported a Python capability handshake"
+		return workerCapability{reason: "NoWorkerPods", message: "no CN Pod has reported a Python capability handshake"}
 	}
-	ready := 0
+	var ready, live int32
+	var expires time.Time
 	reason := "RuntimeStatusBridgeUnavailable"
 	message := "one or more CN-local Python capability handshakes are missing"
 	now := time.Now()
 	for i := range pods {
 		pod := &pods[i]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		live++
 		if pod.Labels[v1alpha1.UDFWorkerEnabledLabel] != v1alpha1.UDFWorkerEnabledValue {
 			continue
 		}
@@ -363,15 +363,22 @@ func aggregateUDFWorkerCapability(policy *v1alpha1.UDFWorkerPolicy, generation s
 			continue
 		}
 		expectedCNUUID := v1alpha1.GetCNPodUUID(pod)
-		if observation.PodUID != string(pod.UID) || observation.CNUUID != expectedCNUUID || observation.Generation != generation {
+		if observation.PodUID != string(pod.UID) || observation.CNUUID != expectedCNUUID || observation.Generation != generation || pod.Annotations[v1alpha1.UDFWorkerGenerationAnno] != generation {
 			reason = v1alpha1.UDFWorkerStatusErrorIdentityMismatch
 			message = v1alpha1.UDFWorkerStatusReasonIdentityMismatch
 			continue
 		}
 
-		if observation.Ready && observation.PodUID == string(pod.UID) &&
-			observation.CNUUID == expectedCNUUID && observation.Generation == generation &&
-			observation.LeaseEpoch != 0 && observation.ErrorClass == "" {
+		if observation.Ready && observation.LeaseEpoch != 0 && observation.ErrorClass == "" {
+			if !workerProcessesMatchObservation(pod, observation.ObservedAt.Time) {
+				reason = v1alpha1.UDFWorkerStatusErrorStale
+				message = "the CN and worker need a handshake from their current processes"
+				continue
+			}
+			deadline := observation.ObservedAt.Add(udfWorkerStatusMaxAge)
+			if expires.IsZero() || deadline.Before(expires) {
+				expires = deadline
+			}
 			ready++
 			continue
 		}
@@ -380,10 +387,29 @@ func aggregateUDFWorkerCapability(policy *v1alpha1.UDFWorkerPolicy, generation s
 			message = observation.Reason
 		}
 	}
-	if ready == int(desiredWorkers) {
-		return true, int32(ready), "CapabilityHandshakeReady", fmt.Sprintf("%d CN-local Python capability handshakes are ready", ready)
+	if ready == desiredWorkers && live == desiredWorkers {
+		return workerCapability{ready: true, count: ready, reason: "CapabilityHandshakeReady", message: fmt.Sprintf("%d CN-local Python capability handshakes are ready", ready), expires: expires}
 	}
-	return false, int32(ready), reason, message
+	return workerCapability{count: ready, reason: reason, message: message, expires: expires}
+}
+
+// A CloneSet in-place restart can preserve the Pod UID and policy generation.
+// Kubernetes timestamps have second resolution, so require a later observation.
+func workerProcessesMatchObservation(pod *corev1.Pod, observed time.Time) bool {
+	var cn, worker bool
+	for _, container := range pod.Status.ContainerStatuses {
+		running := container.State.Running
+		if running == nil || running.StartedAt.IsZero() || !observed.After(running.StartedAt.Time) {
+			continue
+		}
+		switch container.Name {
+		case v1alpha1.ContainerMain:
+			cn = true
+		case v1alpha1.ContainerUDFWorker:
+			worker = true
+		}
+	}
+	return cn && worker
 }
 
 func hasAuthoritativeUDFWorker(policy *v1alpha1.UDFWorkerPolicy, cs *kruisev1alpha1.CloneSet) bool {
