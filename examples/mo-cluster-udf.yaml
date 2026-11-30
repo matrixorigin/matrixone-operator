@@ -4,9 +4,11 @@ metadata:
   name: mo
 spec:
   imageRepository: matrixorigin/matrixone
-  version: nightly-b3da04e0
+  version: nightly-3d3f579e
+  semanticVersion: v4.2.0
   # Development/CI only: replace the placeholder with the digest of the
-  # current MatrixOne Python worker image before creating this resource.
+  # worker built from pkg/udf/python/worker at MatrixOne commit 3d3f579e.
+  # Use the repository where you published that image.
   udfWorker:
     enabled: true
     topology: paired
@@ -38,6 +40,10 @@ spec:
       size: 10Gi
   cnGroups:
   - name: tp
+    # Allow CN connections and lock ownership to drain during worker rollouts.
+    scalingConfig:
+      storeDrainEnabled: true
+      storeDrainTimeout: 5m
     replicas: 2
     cacheVolume:
       size: 10Gi
