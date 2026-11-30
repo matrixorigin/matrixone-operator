@@ -32,14 +32,14 @@ import (
 // fields without inventing a second status protocol. It can be removed when
 // the next MO module release includes the generated binding.
 const (
-	pythonUDFStatusCmd      int32 = 41
+	pythonUDFStatusCmd      int32 = 48
 	maxPythonStatusRPCBytes       = 128 << 10
 )
 
 type pythonUDFStatusRequest struct {
 	RequestID                 uint64                      `protobuf:"varint,1,opt,name=RequestID,proto3" json:"RequestID,omitempty"`
 	CmdMethod                 int32                       `protobuf:"varint,2,opt,name=CmdMethod,proto3" json:"CmdMethod,omitempty"`
-	GetPythonUdfStatusRequest *pythonUDFStatusRequestBody `protobuf:"bytes,43,opt,name=GetPythonUdfStatusRequest,proto3" json:"GetPythonUdfStatusRequest,omitempty"`
+	GetPythonUdfStatusRequest *pythonUDFStatusRequestBody `protobuf:"bytes,50,opt,name=GetPythonUdfStatusRequest,proto3" json:"GetPythonUdfStatusRequest,omitempty"`
 }
 
 type pythonUDFStatusRequestBody struct{}
@@ -48,7 +48,7 @@ type pythonUDFStatusResponse struct {
 	RequestID          uint64                       `protobuf:"varint,1,opt,name=RequestID,proto3" json:"RequestID,omitempty"`
 	CmdMethod          int32                        `protobuf:"varint,2,opt,name=CmdMethod,proto3" json:"CmdMethod,omitempty"`
 	Error              []byte                       `protobuf:"bytes,3,opt,name=Error,proto3" json:"Error,omitempty"`
-	GetPythonUdfStatus *pythonUDFStatusResponseBody `protobuf:"bytes,44,opt,name=GetPythonUdfStatus,proto3" json:"GetPythonUdfStatus,omitempty"`
+	GetPythonUdfStatus *pythonUDFStatusResponseBody `protobuf:"bytes,51,opt,name=GetPythonUdfStatus,proto3" json:"GetPythonUdfStatus,omitempty"`
 }
 
 type pythonUDFStatusResponseBody struct {

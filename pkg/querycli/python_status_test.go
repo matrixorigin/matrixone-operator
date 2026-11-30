@@ -9,6 +9,7 @@
 package querycli
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -26,6 +27,12 @@ func TestPythonUDFStatusWireRoundTrip(t *testing.T) {
 	data, err := proto.Marshal(request)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// MatrixOne query.proto uses method 48 and length-delimited field 50.
+	// A consumer-only round trip would also pass with an obsolete request tag.
+	wantRequest := []byte{0x08, 0x07, 0x10, 0x30, 0x92, 0x03, 0x00}
+	if !bytes.Equal(data, wantRequest) {
+		t.Fatalf("request wire = %x, want %x", data, wantRequest)
 	}
 	var decodedRequest pythonUDFStatusRequest
 	if err := proto.Unmarshal(data, &decodedRequest); err != nil {
