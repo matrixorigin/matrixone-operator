@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -223,31 +223,35 @@ var _ = Describe("CNSet test", func() {
 		Expect(err).To(Succeed())
 		Expect(kubeCli.Delete(ctx, nodePort)).To(Succeed())
 		Expect(kubeCli.Delete(ctx, c)).To(Succeed())
-		Expect(kubeCli.Delete(ctx, d)).To(Succeed())
-		Expect(kubeCli.Delete(ctx, l)).To(Succeed())
+		// Draining and CNStore finalization still need HAKeeper. Keep the
+		// dependencies alive until both CNSets and their Pods are gone.
 		Eventually(func() error {
-			err := kubeCli.Get(ctx, client.ObjectKeyFromObject(c), c)
-			if err == nil {
-				logger.Infow("wait cnset teardown", "cnset", c.Name)
-				return errWait
-			}
-			if !apierrors.IsNotFound(err) {
-				logger.Errorw("unexpected error when get cnset", "cnset", c, "error", err)
-				return err
+			for _, cn := range []*v1alpha1.CNSet{c, nodePort} {
+				err := kubeCli.Get(ctx, client.ObjectKeyFromObject(cn), cn)
+				if err == nil {
+					logger.Infow("wait cnset teardown", "cnset", cn.Name)
+					return errWait
+				}
+				if !apierrors.IsNotFound(err) {
+					logger.Errorw("unexpected error when get cnset", "cnset", cn.Name, "error", err)
+					return err
+				}
 			}
 			podList := &corev1.PodList{}
-			err = kubeCli.List(ctx, podList, client.InNamespace(c.Namespace))
+			err := kubeCli.List(ctx, podList, client.InNamespace(c.Namespace))
 			if err != nil {
 				logger.Errorw("error list pods", "error", err)
 				return err
 			}
 			for _, pod := range podList.Items {
-				if strings.HasPrefix(pod.Name, c.Name) {
+				if strings.HasPrefix(pod.Name, c.Name) || strings.HasPrefix(pod.Name, nodePort.Name) {
 					logger.Infow("Pod that belongs to the cnset is not cleaned", "pod", pod.Name)
 					return errWait
 				}
 			}
 			return nil
 		}, teardownClusterTimeout, pollInterval).Should(Succeed())
+		Expect(kubeCli.Delete(ctx, d)).To(Succeed())
+		Expect(kubeCli.Delete(ctx, l)).To(Succeed())
 	})
 })
