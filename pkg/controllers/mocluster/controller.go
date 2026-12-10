@@ -505,11 +505,20 @@ func (r *MatrixOneClusterActor) Finalize(ctx *recon.Context[*v1alpha1.MatrixOneC
 		return true, nil
 	}
 	mo := ctx.Obj
-	err := ctx.Client.DeleteAllOf(ctx, &v1alpha1.CNSet{}, client.InNamespace(mo.Namespace), client.MatchingLabels(
-		map[string]string{common.MatrixoneClusterLabelKey: mo.Name},
-	))
+	cnSelector := client.MatchingLabels{common.MatrixoneClusterLabelKey: mo.Name}
+	err := ctx.Client.DeleteAllOf(ctx, &v1alpha1.CNSet{}, client.InNamespace(mo.Namespace), cnSelector)
 	if err := util.Ignore(apierrors.IsNotFound, err); err != nil {
 		return false, err
+	}
+	// CNSet finalization waits for its Pods, whose finalizers still need
+	// HAKeeper to deregister CN stores. Keep LogSet and DNSet running until
+	// every CNSet has completed cleanup, including any worker isolation policy.
+	cnSets := &v1alpha1.CNSetList{}
+	if err := ctx.List(cnSets, client.InNamespace(mo.Namespace), cnSelector); err != nil {
+		return false, err
+	}
+	if len(cnSets.Items) != 0 {
+		return false, nil
 	}
 	objs := []client.Object{
 		&v1alpha1.LogSet{ObjectMeta: v1alpha1.LogSetKey(mo)},
