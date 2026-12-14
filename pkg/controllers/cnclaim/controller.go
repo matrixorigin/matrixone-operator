@@ -58,6 +58,7 @@ const (
 // Actor reconciles CN Claim
 type Actor struct {
 	clientMgr *mocli.MORPCClientManager
+	apiReader client.Reader
 	sqlProbe  sqlReadyProbe
 
 	proberOnce sync.Once
@@ -235,10 +236,15 @@ func (r *Actor) syncBindPod(ctx *recon.Context[*v1alpha1.CNClaim], pod *corev1.P
 		return recon.ErrReSync("pod is not in normal state, wait", retryPatchInterval)
 	}
 	c := ctx.Obj
-	probed := needSQLProbe(c, pod)
+	key, err := probeKeyForPod(pod)
+	if err != nil {
+		return err
+	}
+	previous := c.Status.Store
+	probed := previous.BoundTime == nil || previous.VerifiedPodUID != key.uid || previous.VerifiedContainerID != key.containerID
 	if probed {
 		// do not publish Working (and thus make the CN routable by proxy) before the CN can serve SQL
-		if err := r.checkSQLReady(pod); err != nil {
+		if err := r.checkSQLReady(ctx, pod, key); err != nil {
 			return err
 		}
 	}
@@ -269,8 +275,10 @@ func (r *Actor) syncBindPod(ctx *recon.Context[*v1alpha1.CNClaim], pod *corev1.P
 		c.Status.Phase = v1alpha1.CNClaimPhaseBound
 	}
 	newStore := toStoreStatus(store, pod)
+	newStore.VerifiedPodUID = key.uid
+	newStore.VerifiedContainerID = key.containerID
 	if probed {
-		// refresh boundTime if store changed or the CN restarted, so the next sync can skip probing
+		// Restart the migration propagation delay when publishing a newly verified instance.
 		newStore.BoundTime = &metav1.Time{Time: time.Now()}
 	} else {
 		newStore.BoundTime = c.Status.Store.BoundTime
@@ -551,6 +559,7 @@ func (r *Actor) patchStore(ctx *recon.Context[*v1alpha1.CNClaim], pod *corev1.Po
 }
 
 func (r *Actor) Start(mgr manager.Manager) error {
+	r.apiReader = mgr.GetAPIReader()
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.CNClaim{}, claimPodNameField, indexClaimByPodName); err != nil {
 		return errors.WrapPrefix(err, "error indexing CNClaims by pod name", 0)
 	}

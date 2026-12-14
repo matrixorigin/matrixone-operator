@@ -26,9 +26,9 @@ import (
 
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
 	"github.com/matrixorigin/matrixone-operator/pkg/controllers/cnset"
-	"github.com/matrixorigin/matrixone-operator/pkg/controllers/common"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -74,25 +74,27 @@ func probeMySQLHandshake(ctx context.Context, addr string) error {
 	return nil
 }
 
-// needSQLProbe reports whether the current CN process may not have been verified
-// yet: the pod was never bound by this claim, or its main container started at or
-// after the last bind (e.g. in-place update or restart). Times are persisted with
-// second precision, so a start within the bound second is treated as a restart.
-func needSQLProbe(c *v1alpha1.CNClaim, pod *corev1.Pod) bool {
-	bound := c.Status.Store.BoundTime
-	if c.Status.Store.PodName != pod.Name || bound == nil {
-		return true
-	}
-	started := common.GetCNStartedTime(pod)
-	return started == nil || !started.Before(bound.Time)
+// sqlProbeKey identifies the running CN container and the endpoint probed.
+type sqlProbeKey struct {
+	uid         types.UID
+	containerID string
+	addr        string
 }
 
-// sqlProbeKey identifies one CN process: a restart changes the start time and
-// thus never reuses a result obtained for the previous process.
-type sqlProbeKey struct {
-	uid     types.UID
-	started int64
-	addr    string
+func probeKeyForPod(pod *corev1.Pod) (sqlProbeKey, error) {
+	if pod.UID == "" || pod.Status.PodIP == "" {
+		return sqlProbeKey{}, fmt.Errorf("%w: waiting for pod UID and IP", errSQLNotReady)
+	}
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == v1alpha1.ContainerMain && c.State.Running != nil && c.ContainerID != "" {
+			return sqlProbeKey{
+				uid:         pod.UID,
+				containerID: c.ContainerID,
+				addr:        net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(cnset.CNSQLPort)),
+			}, nil
+		}
+	}
+	return sqlProbeKey{}, fmt.Errorf("%w: waiting for running main container ID", errSQLNotReady)
 }
 
 type sqlProbeResult struct {
@@ -177,16 +179,24 @@ func (r *Actor) sqlProber() *asyncSQLProber {
 	return r.prober
 }
 
-func (r *Actor) checkSQLReady(pod *corev1.Pod) error {
-	if pod.Status.PodIP == "" {
-		return fmt.Errorf("%w: pod IP is not assigned", errSQLNotReady)
+func (r *Actor) checkSQLReady(ctx context.Context, pod *corev1.Pod, key sqlProbeKey) error {
+	if err := r.sqlProber().check(key); err != nil {
+		return err
 	}
-	key := sqlProbeKey{
-		uid:  pod.UID,
-		addr: net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(cnset.CNSQLPort)),
+	// A successful handshake may have been waiting in the cache for several
+	// seconds. Check the API server's current Pod before publishing Working.
+	readCtx, cancel := context.WithTimeout(ctx, sqlProbeTimeout)
+	defer cancel()
+	live := &corev1.Pod{}
+	if err := r.apiReader.Get(readCtx, client.ObjectKeyFromObject(pod), live); err != nil {
+		return err
 	}
-	if started := common.GetCNStartedTime(pod); started != nil {
-		key.started = started.UnixNano()
+	liveKey, err := probeKeyForPod(live)
+	if err != nil {
+		return err
 	}
-	return r.sqlProber().check(key)
+	if liveKey != key || live.DeletionTimestamp != nil {
+		return fmt.Errorf("%w: probed CN was replaced or is terminating", errSQLNotReady)
+	}
+	return nil
 }
