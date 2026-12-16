@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -110,19 +110,10 @@ func (c *cnSetValidator) ValidateCreate(_ context.Context, obj runtime.Object) (
 	if !ok {
 		return nil, unexpectedKindError("CNSet", obj)
 	}
-	var errs field.ErrorList
-	errs = append(errs, validateLogSetRef(&cnSet.Deps.LogSetRef, field.NewPath("deps"))...)
-	errs = append(errs, c.ValidateSpecCreate(&cnSet.Spec)...)
-	errs = append(errs, validatePodSet(&cnSet.Spec.PodSet, field.NewPath("spec"))...)
-	return nil, invalidOrNil(errs, cnSet)
+	return nil, invalidOrNil(c.validate(cnSet, nil), cnSet)
 }
 
-func (c *cnSetValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (warnings admission.Warnings, err error) {
-	var errs field.ErrorList
-	warnings, err = c.ValidateCreate(ctx, newObj)
-	if err != nil {
-		return warnings, err
-	}
+func (c *cnSetValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (warnings admission.Warnings, err error) {
 	oldCN, ok := oldObj.(*v1alpha1.CNSet)
 	if !ok {
 		return nil, unexpectedKindError("CNSet", oldObj)
@@ -131,13 +122,20 @@ func (c *cnSetValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runt
 	if !ok {
 		return nil, unexpectedKindError("CNSet", newObj)
 	}
-	errs = append(errs, validatePodSetUpdate(&oldCN.Spec.PodSet, &newCN.Spec.PodSet, field.NewPath("spec"))...)
+	errs := c.validate(newCN, &oldCN.Spec.PodSet)
+	errs = append(errs, validateOperatorVersionUpdate(&oldCN.Spec.PodSet, &newCN.Spec.PodSet, field.NewPath("spec"))...)
 	errs = append(errs, validateVolumeUpdate(oldCN.Spec.CacheVolume, newCN.Spec.CacheVolume, field.NewPath("spec").Child("cacheVolume"))...)
 	return nil, invalidOrNil(errs, newCN)
 }
 
 func (c *cnSetValidator) ValidateDelete(_ context.Context, _ runtime.Object) (warnings admission.Warnings, err error) {
 	return nil, nil
+}
+
+func (c *cnSetValidator) validate(cnSet *v1alpha1.CNSet, oldPodSet *v1alpha1.PodSet) field.ErrorList {
+	errs := validateLogSetRef(&cnSet.Deps.LogSetRef, field.NewPath("deps"))
+	errs = append(errs, c.ValidateSpecCreate(&cnSet.Spec)...)
+	return append(errs, validatePodSet(&cnSet.Spec.PodSet, oldPodSet, field.NewPath("spec"))...)
 }
 
 func (c *cnSetValidator) ValidateSpecCreate(spec *v1alpha1.CNSetSpec) field.ErrorList {
