@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -146,7 +146,7 @@ func (l *logSetValidator) ValidateCreate(_ context.Context, obj runtime.Object) 
 		return nil, unexpectedKindError("LogSet", obj)
 	}
 	errs := l.ValidateSpecCreate(logSet.ObjectMeta, &logSet.Spec)
-	errs = append(errs, validatePodSet(&logSet.Spec.PodSet, field.NewPath("spec"))...)
+	errs = append(errs, validatePodSet(&logSet.Spec.PodSet, nil, field.NewPath("spec"))...)
 	return nil, invalidOrNil(errs, logSet)
 }
 

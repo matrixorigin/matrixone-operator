@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -79,20 +79,10 @@ func (d *dnSetValidator) ValidateCreate(_ context.Context, obj runtime.Object) (
 	if !ok {
 		return nil, unexpectedKindError("DNSet", obj)
 	}
-	var errs field.ErrorList
-	errs = append(errs, validateLogSetRef(&dnSet.Deps.LogSetRef, field.NewPath("deps"))...)
-	errs = append(errs, d.ValidateSpecCreate(&dnSet.Spec)...)
-	errs = append(errs, validatePodSet(&dnSet.Spec.PodSet, field.NewPath("spec"))...)
-	errs = append(errs, d.validateConfig(dnSet.Spec.Config, field.NewPath("spec").Child("config"))...)
-	return nil, invalidOrNil(errs, dnSet)
+	return nil, invalidOrNil(d.validate(dnSet, nil), dnSet)
 }
 
-func (d *dnSetValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runtime.Object) (warnings admission.Warnings, err error) {
-	var errs field.ErrorList
-	warnings, err = d.ValidateCreate(ctx, newObj)
-	if err != nil {
-		return warnings, err
-	}
+func (d *dnSetValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (warnings admission.Warnings, err error) {
 	oldDN, ok := oldObj.(*v1alpha1.DNSet)
 	if !ok {
 		return nil, unexpectedKindError("DNSet", oldObj)
@@ -101,12 +91,20 @@ func (d *dnSetValidator) ValidateUpdate(ctx context.Context, oldObj, newObj runt
 	if !ok {
 		return nil, unexpectedKindError("DNSet", newObj)
 	}
+	errs := d.validate(newDN, &oldDN.Spec.PodSet)
 	errs = append(errs, validateVolumeUpdate(oldDN.Spec.CacheVolume, newDN.Spec.CacheVolume, field.NewPath("spec").Child("cacheVolume"))...)
-	return warnings, invalidOrNil(errs, newDN)
+	return nil, invalidOrNil(errs, newDN)
 }
 
 func (d *dnSetValidator) ValidateDelete(_ context.Context, _ runtime.Object) (warnings admission.Warnings, err error) {
 	return nil, nil
+}
+
+func (d *dnSetValidator) validate(dnSet *v1alpha1.DNSet, oldPodSet *v1alpha1.PodSet) field.ErrorList {
+	errs := validateLogSetRef(&dnSet.Deps.LogSetRef, field.NewPath("deps"))
+	errs = append(errs, d.ValidateSpecCreate(&dnSet.Spec)...)
+	errs = append(errs, validatePodSet(&dnSet.Spec.PodSet, oldPodSet, field.NewPath("spec"))...)
+	return append(errs, d.validateConfig(dnSet.Spec.Config, field.NewPath("spec").Child("config"))...)
 }
 
 func (d *dnSetValidator) ValidateSpecCreate(spec *v1alpha1.DNSetSpec) field.ErrorList {

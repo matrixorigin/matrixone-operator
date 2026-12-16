@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -59,17 +59,20 @@ func (w *webUIValidator) ValidateCreate(_ context.Context, obj runtime.Object) (
 	if !ok {
 		return nil, unexpectedKindError("WebUI", obj)
 	}
-	var errs field.ErrorList
-	errs = append(errs, validatePodSet(&webui.Spec.PodSet, field.NewPath("spec"))...)
-	return nil, invalidOrNil(errs, webui)
+	return nil, invalidOrNil(validatePodSet(&webui.Spec.PodSet, nil, field.NewPath("spec")), webui)
 }
 
-func (w *webUIValidator) ValidateUpdate(ctx context.Context, _, newObj runtime.Object) (warnings admission.Warnings, err error) {
-	warnings, err = w.ValidateCreate(ctx, newObj)
-	if err != nil {
-		return warnings, err
+func (w *webUIValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (warnings admission.Warnings, err error) {
+	oldWebUI, ok := oldObj.(*v1alpha1.WebUI)
+	if !ok {
+		return nil, unexpectedKindError("WebUI", oldObj)
 	}
-	return warnings, nil
+	newWebUI, ok := newObj.(*v1alpha1.WebUI)
+	if !ok {
+		return nil, unexpectedKindError("WebUI", newObj)
+	}
+	errs := validatePodSet(&newWebUI.Spec.PodSet, &oldWebUI.Spec.PodSet, field.NewPath("spec"))
+	return nil, invalidOrNil(errs, newWebUI)
 }
 
 func (w *webUIValidator) ValidateDelete(_ context.Context, _ runtime.Object) (warnings admission.Warnings, err error) {

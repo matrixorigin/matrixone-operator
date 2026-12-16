@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/kubernetes/pkg/apis/core"
 	apiscorev1 "k8s.io/kubernetes/pkg/apis/core/v1"
+	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
@@ -81,7 +82,7 @@ func validateGoMemLimitPercent(memPercent *int, path *field.Path) field.ErrorLis
 	return errs
 }
 
-func validatePodSet(podSet *v1alpha1.PodSet, path *field.Path) field.ErrorList {
+func validatePodSet(podSet, oldPodSet *v1alpha1.PodSet, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	if podSet.ClusterDomain != "" {
 		errs = append(errs, validation.IsFullyQualifiedDomainName(path.Child("clusterDomain"), podSet.ClusterDomain)...)
@@ -89,8 +90,12 @@ func validatePodSet(podSet *v1alpha1.PodSet, path *field.Path) field.ErrorList {
 	if podSet.Overlay != nil {
 		errs = append(errs, validateOverlays(podSet.Overlay, path.Child("overlay"))...)
 	}
-	if _, ok := podSet.GetSemVer(); !ok {
-		errs = append(errs, field.Invalid(path.Child("semanticVersion"), podSet.SemanticVersion, "a valid semanticVersion must be set or the image tag must be valid sematic version instead"))
+	// Existing PodSets may predate version validation. An unrelated update
+	// (including removing a finalizer) should not require a version change.
+	if oldPodSet == nil || oldPodSet.Image != podSet.Image || !pointer.StringEqual(oldPodSet.SemanticVersion, podSet.SemanticVersion) {
+		if _, ok := podSet.GetSemVer(); !ok {
+			errs = append(errs, field.Invalid(path.Child("semanticVersion"), podSet.SemanticVersion, "a valid semanticVersion must be set or the image tag must be valid sematic version instead"))
+		}
 	}
 
 	if podSet.ExportToPrometheus != nil && *podSet.ExportToPrometheus {
@@ -284,14 +289,8 @@ func validateVolumeClaims(pvcs []core.PersistentVolumeClaim, path *field.Path) f
 	return errs
 }
 
-func validatePodSetUpdate(oldPodSet, newPodSet *v1alpha1.PodSet, path *field.Path) field.ErrorList {
+func validateOperatorVersionUpdate(oldPodSet, newPodSet *v1alpha1.PodSet, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if _, ok := oldPodSet.GetSemVer(); ok {
-		// if the old CNSet has a semantic version, then we need to make sure the new one is compatible
-		if _, ok := newPodSet.GetSemVer(); !ok {
-			errs = append(errs, field.Invalid(path.Child("semanticVersion"), newPodSet.SemanticVersion, "new version must also be semantic"))
-		}
-	}
 	if newPodSet.GetOperatorVersion().LT(oldPodSet.GetOperatorVersion()) {
 		errs = append(errs, field.Invalid(path.Child("operatorVersion"), newPodSet.OperatorVersion, "new operatorVersion must be greater than or equal to the oldVersion"))
 	}
