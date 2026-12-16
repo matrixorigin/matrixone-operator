@@ -27,6 +27,7 @@ import (
 	kruisev1 "github.com/openkruise/kruise-api/apps/v1beta1"
 	kruisepolicy "github.com/openkruise/kruise-api/policy/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -320,6 +321,76 @@ func TestMatrixOneClusterActor_Initialize(t *testing.T) {
 			ctx := fake.NewContext(tt.mo, cli, eventEmitter)
 			_, _ = r.Observe(ctx)
 			tt.expect(g, cli, tt.mo)
+		})
+	}
+}
+
+func TestMatrixOneClusterFinalizeWaitsForCNSets(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		name := "python-disabled"
+		if enabled {
+			name = "python-enabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			mo := &v1alpha1.MatrixOneCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test"}}
+			ls := &v1alpha1.LogSet{ObjectMeta: v1alpha1.LogSetKey(mo)}
+			dn := &v1alpha1.DNSet{ObjectMeta: v1alpha1.DNSetKey(mo)}
+			objects := []client.Object{mo, ls, dn}
+			var sets []*v1alpha1.CNSet
+			for _, group := range []string{"tp", "ap"} {
+				cn := &v1alpha1.CNSet{ObjectMeta: metav1.ObjectMeta{
+					Namespace:  mo.Namespace,
+					Name:       mo.Name + "-" + group,
+					Labels:     map[string]string{common.MatrixoneClusterLabelKey: mo.Name},
+					Finalizers: []string{"test.matrixorigin.io/cn-cleanup"},
+				}}
+				if enabled {
+					cn.Spec.UDFWorker = &v1alpha1.UDFWorkerPolicy{Enabled: true}
+				}
+				sets = append(sets, cn)
+				objects = append(objects, cn)
+			}
+			unrelated := []*v1alpha1.CNSet{
+				{ObjectMeta: metav1.ObjectMeta{Namespace: mo.Namespace, Name: "other", Labels: map[string]string{common.MatrixoneClusterLabelKey: "other"}}},
+				{ObjectMeta: metav1.ObjectMeta{Namespace: "other", Name: "test-tp", Labels: map[string]string{common.MatrixoneClusterLabelKey: mo.Name}}},
+			}
+			for _, cn := range unrelated {
+				objects = append(objects, cn)
+			}
+			cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(objects...).Build()
+			ctx := fake.NewContext(mo, cli, nil)
+			actor := &MatrixOneClusterActor{}
+
+			// CN finalizers represent Pod cleanup and HAKeeper deregistration.
+			// Keep both dependencies through every partially completed group.
+			for _, cn := range sets {
+				done, err := actor.Finalize(ctx)
+				g.Expect(err).To(Succeed())
+				g.Expect(done).To(BeFalse())
+				for _, dependency := range []client.Object{ls, dn} {
+					g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(dependency), dependency)).To(Succeed(), "CN cleanup still needs the LogSet and DNSet")
+					g.Expect(dependency.GetDeletionTimestamp().IsZero()).To(BeTrue(), "dependencies must remain running until every CNSet is gone")
+				}
+				g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(cn), cn)).To(Succeed())
+				g.Expect(cn.DeletionTimestamp.IsZero()).To(BeFalse())
+				cn.Finalizers = nil
+				g.Expect(cli.Update(ctx, cn)).To(Succeed())
+			}
+
+			done, err := actor.Finalize(ctx)
+			g.Expect(err).To(Succeed())
+			g.Expect(done).To(BeFalse())
+			for _, dependency := range []client.Object{ls, dn} {
+				g.Expect(apierrors.IsNotFound(cli.Get(ctx, client.ObjectKeyFromObject(dependency), dependency))).To(BeTrue())
+			}
+			done, err = actor.Finalize(ctx)
+			g.Expect(err).To(Succeed())
+			g.Expect(done).To(BeTrue())
+			for _, cn := range unrelated {
+				g.Expect(cli.Get(ctx, client.ObjectKeyFromObject(cn), cn)).To(Succeed())
+				g.Expect(cn.DeletionTimestamp.IsZero()).To(BeTrue())
+			}
 		})
 	}
 }

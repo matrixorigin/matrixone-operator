@@ -44,7 +44,11 @@ func (c *withCNSet) poolingCNReconcile(ctx *recon.Context[*corev1.Pod]) error {
 		// recycle the pod
 		timeStr, ok := pod.Annotations[common.ReclaimedAt]
 		if !ok {
-			// legacy pod, simply return it to the pool
+			// Legacy Pods have no drain start time. A paired worker still
+			// requires Pod replacement before another claim can bind it.
+			if c.pythonUDFEnabled(pod) {
+				return evictPoolPodGracefully(ctx, pod)
+			}
 			return c.patchPhase(ctx, v1alpha1.CNPodPhaseIdle)
 		}
 		parsed, err := time.Parse(time.RFC3339, timeStr)
@@ -67,8 +71,8 @@ func (c *withCNSet) poolingCNReconcile(ctx *recon.Context[*corev1.Pod]) error {
 			return errors.WrapPrefix(err, "error get store connection count", 0)
 		}
 		if storeConnection.IsSafeToReclaim() {
-			if _, ok := pod.Annotations[v1alpha1.DeleteOnReclaimAnno]; ok {
-				ctx.Log.Info("evict pod since deleteOnReclaim is set")
+			if _, mustDelete := pod.Annotations[v1alpha1.DeleteOnReclaimAnno]; mustDelete || c.pythonUDFEnabled(pod) {
+				ctx.Log.Info("replace drained Pod before reuse")
 				return evictPoolPodGracefully(ctx, pod)
 			}
 			// #3971: do not reuse direct pod
@@ -103,6 +107,26 @@ func (c *withCNSet) poolingCNReconcile(ctx *recon.Context[*corev1.Pod]) error {
 	default:
 		return errors.Errorf("unkown CN phase %s", pod.Labels[v1alpha1.CNPodPhaseLabel])
 	}
+}
+
+// pythonUDFEnabled treats the Pod marker as an optimization, not as the
+// source of truth. The CNSet policy is controller-owned and remains available
+// through the resolved withCNSet even if a stale Pod update removed the
+// marker. This keeps a Python-enabled Pod out of the Idle pool on every
+// reclaim path, including the legacy missing-ReclaimedAt fast path.
+func (c *withCNSet) pythonUDFEnabled(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if pod.Labels[v1alpha1.UDFWorkerEnabledLabel] == v1alpha1.UDFWorkerEnabledValue {
+		return true
+	}
+	for _, container := range pod.Spec.Containers {
+		if container.Name == v1alpha1.ContainerUDFWorker {
+			return true
+		}
+	}
+	return c.cn != nil && c.cn.Spec.UDFWorker.IsEnabled()
 }
 
 func (c *withCNSet) patchPhase(ctx *recon.Context[*corev1.Pod], phase string) error {
