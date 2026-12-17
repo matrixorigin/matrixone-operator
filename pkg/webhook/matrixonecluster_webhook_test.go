@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -155,7 +155,7 @@ var _ = Describe("MatrixOneCluster Webhook", func() {
 						Replicas: 2,
 					},
 				},
-				Version: "test",
+				Version: "4.2.9",
 			},
 		}
 		Expect(k8sClient.Create(context.TODO(), cluster)).To(Succeed())
@@ -173,6 +173,14 @@ var _ = Describe("MatrixOneCluster Webhook", func() {
 			},
 		}
 		Expect(k8sClient.Update(context.TODO(), cluster)).To(Succeed())
+
+		By("rejecting an image change the generated PodSets could not reconcile")
+		invalidVersion := cluster.DeepCopy()
+		invalidVersion.Spec.Version = "commit-abcdef"
+		Expect(k8sClient.Update(context.TODO(), invalidVersion)).To(MatchError(ContainSubstring("spec.tp.semanticVersion")))
+		invalidVersion.Spec.SemanticVersion = pointer.String("4.2.9")
+		Expect(k8sClient.Update(context.TODO(), invalidVersion)).To(Succeed())
+		cluster = invalidVersion
 
 		By("reject invalid update")
 		invalidReplica := cluster.DeepCopy()

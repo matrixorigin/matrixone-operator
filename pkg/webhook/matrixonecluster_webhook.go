@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -135,7 +135,11 @@ func (m *matrixOneClusterValidator) ValidateCreate(_ context.Context, obj runtim
 	errs = append(errs, m.validateMutateCommon(moc)...)
 	//errs = append(errs, r.Spec.LogService.ValidateCreate(LogSetKey(r))...)
 	errs = append(errs, m.logService.ValidateSpecCreate(v1alpha1.LogSetKey(moc), &moc.Spec.LogService)...)
-	return nil, invalidOrNil(errs, moc)
+	// Keep accepting legacy cluster manifests while surfacing the error a child webhook would return.
+	for _, err := range validateClusterPodSetVersions(nil, moc) {
+		warnings = append(warnings, err.Error())
+	}
+	return warnings, invalidOrNil(errs, moc)
 }
 
 func (m *matrixOneClusterValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (warnings admission.Warnings, err error) {
@@ -145,7 +149,63 @@ func (m *matrixOneClusterValidator) ValidateUpdate(_ context.Context, oldObj, ne
 
 	old := oldObj.(*v1alpha1.MatrixOneCluster)
 	errs = append(errs, m.logService.ValidateSpecUpdate(&old.Spec.LogService, &moc.Spec.LogService, v1alpha1.LogSetKey(moc))...)
+	errs = append(errs, validateClusterPodSetVersions(old, moc)...)
 	return nil, invalidOrNil(errs, moc)
+}
+
+func validateClusterPodSetVersions(old, current *v1alpha1.MatrixOneCluster) field.ErrorList {
+	oldSpecs := make(map[string]*v1alpha1.PodSet)
+	if old != nil {
+		for _, component := range clusterPodSetVersions(old) {
+			oldSpecs[component.name] = component.spec
+		}
+	}
+	var errs field.ErrorList
+	for _, component := range clusterPodSetVersions(current) {
+		if err := validatePodSetVersion(component.spec, oldSpecs[component.name], component.path); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errs
+}
+
+type clusterPodSetVersion struct {
+	name string
+	path *field.Path
+	spec *v1alpha1.PodSet
+}
+
+func clusterPodSetVersions(cluster *v1alpha1.MatrixOneCluster) []clusterPodSetVersion {
+	spec := &cluster.Spec
+	path := field.NewPath("spec")
+	var components []clusterPodSetVersion
+	add := func(name string, childPath *field.Path, podSet v1alpha1.PodSet) {
+		// Match the image and version defaults the controller applies to the child.
+		if podSet.Image == "" {
+			podSet.Image = cluster.DefaultImage()
+		}
+		if podSet.SemanticVersion == nil {
+			podSet.SemanticVersion = spec.SemanticVersion
+		}
+		components = append(components, clusterPodSetVersion{name: name, path: childPath, spec: &podSet})
+	}
+	add("logService", path.Child("logService"), spec.LogService.PodSet)
+	if spec.TN != nil {
+		add("tn", path.Child("tn"), spec.TN.PodSet)
+	} else if spec.DN != nil {
+		add("tn", path.Child("dn"), spec.DN.PodSet)
+	}
+	if spec.TP != nil {
+		add("cn/tp", path.Child("tp"), spec.TP.PodSet)
+	}
+	if spec.AP != nil {
+		add("cn/ap", path.Child("ap"), spec.AP.PodSet)
+	}
+	for i := range spec.CNGroups {
+		group := &spec.CNGroups[i]
+		add("cn/"+group.Name, path.Child("cnGroups").Index(i), group.PodSet)
+	}
+	return components
 }
 
 func (m *matrixOneClusterValidator) ValidateDelete(_ context.Context, _ runtime.Object) (warnings admission.Warnings, err error) {

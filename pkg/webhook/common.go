@@ -90,12 +90,8 @@ func validatePodSet(podSet, oldPodSet *v1alpha1.PodSet, path *field.Path) field.
 	if podSet.Overlay != nil {
 		errs = append(errs, validateOverlays(podSet.Overlay, path.Child("overlay"))...)
 	}
-	// Existing PodSets may predate version validation. An unrelated update
-	// (including removing a finalizer) should not require a version change.
-	if oldPodSet == nil || oldPodSet.Image != podSet.Image || !pointer.StringEqual(oldPodSet.SemanticVersion, podSet.SemanticVersion) {
-		if _, ok := podSet.GetSemVer(); !ok {
-			errs = append(errs, field.Invalid(path.Child("semanticVersion"), podSet.SemanticVersion, "a valid semanticVersion must be set or the image tag must be valid sematic version instead"))
-		}
+	if err := validatePodSetVersion(podSet, oldPodSet, path); err != nil {
+		errs = append(errs, err)
 	}
 
 	if podSet.ExportToPrometheus != nil && *podSet.ExportToPrometheus {
@@ -112,6 +108,17 @@ func validatePodSet(podSet, oldPodSet *v1alpha1.PodSet, path *field.Path) field.
 	errs = append(errs, metav1validation.ValidateLabels(podSet.NodeSelector, path.Child("nodeSelector"))...)
 
 	return errs
+}
+
+func validatePodSetVersion(podSet, oldPodSet *v1alpha1.PodSet, path *field.Path) *field.Error {
+	// Existing PodSets may predate version validation. Unrelated updates must remain possible.
+	if oldPodSet != nil && oldPodSet.Image == podSet.Image && pointer.StringEqual(oldPodSet.SemanticVersion, podSet.SemanticVersion) {
+		return nil
+	}
+	if _, ok := podSet.GetSemVer(); !ok {
+		return field.Invalid(path.Child("semanticVersion"), podSet.SemanticVersion, "set a valid semanticVersion or use a semantic-version image tag")
+	}
+	return nil
 }
 
 func validateOverlays(overlay *v1alpha1.Overlay, path *field.Path) field.ErrorList {

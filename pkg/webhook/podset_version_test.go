@@ -17,9 +17,12 @@ package webhook
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/pointer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -128,4 +131,75 @@ func assertPodSetValidationField(t *testing.T, err error, want string) {
 		}
 	}
 	t.Fatalf("expected validation error for %s, got %v", want, err)
+}
+
+func TestMatrixOneClusterPodSetVersionValidation(t *testing.T) {
+	ctx := context.Background()
+	validator := &matrixOneClusterValidator{
+		cn: &cnSetValidator{}, dn: &dnSetValidator{}, logService: &logSetValidator{},
+	}
+	cluster := &v1alpha1.MatrixOneCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-mo"},
+		Spec: v1alpha1.MatrixOneClusterSpec{
+			ImageRepository: "example.invalid/matrixone",
+			Version:         "4.2.9",
+			TN:              &v1alpha1.DNSetSpec{},
+			TP:              &v1alpha1.CNSetSpec{},
+			LogService: v1alpha1.LogSetSpec{
+				Volume: v1alpha1.Volume{Size: resource.MustParse("10Gi")},
+				SharedStorage: v1alpha1.SharedStorageProvider{
+					FileSystem: &v1alpha1.FileSystemProvider{Path: "/data"},
+				},
+			},
+		},
+	}
+	(&logSetDefaulter{}).DefaultSpec(&cluster.Spec.LogService)
+	legacy := cluster.DeepCopy()
+	legacy.Spec.Version = "commit-abcdef"
+
+	t.Run("legacy create warns before reconciliation", func(t *testing.T) {
+		warnings, err := validator.ValidateCreate(ctx, legacy)
+		assertPodSetValidationField(t, err, "")
+		if !strings.Contains(strings.Join(warnings, "\n"), "spec.tp.semanticVersion") {
+			t.Fatalf("expected a warning for the effective TP version, got %v", warnings)
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		old   *v1alpha1.MatrixOneCluster
+		edit  func(*v1alpha1.MatrixOneClusterSpec)
+		field string
+	}{
+		{"reject commit tag inherited from cluster", cluster, func(s *v1alpha1.MatrixOneClusterSpec) {
+			s.Version = "commit-fedcba"
+		}, "spec.tp.semanticVersion"},
+		{"reject invalid TN image override", cluster, func(s *v1alpha1.MatrixOneClusterSpec) {
+			s.TN.Image = "example.invalid/matrixone:commit-fedcba"
+		}, "spec.tn.semanticVersion"},
+		{"accept commit tag with global version", cluster, func(s *v1alpha1.MatrixOneClusterSpec) {
+			s.Version = "commit-fedcba"
+			s.SemanticVersion = pointer.String("4.2.9")
+		}, ""},
+		{"reject invalid component override despite global version", cluster, func(s *v1alpha1.MatrixOneClusterSpec) {
+			s.SemanticVersion = pointer.String("4.2.9")
+			s.TP.SemanticVersion = pointer.String("unknown")
+		}, "spec.tp.semanticVersion"},
+		{"accept unrelated legacy update", legacy, func(s *v1alpha1.MatrixOneClusterSpec) {
+			s.TP.Replicas++
+		}, ""},
+		{"reject invalid version of a new CN group", legacy, func(s *v1alpha1.MatrixOneClusterSpec) {
+			s.CNGroups = []v1alpha1.CNGroup{{Name: "analytics"}}
+		}, "spec.cnGroups[0].semanticVersion"},
+		{"allow the same legacy CN to move from TP to a group", legacy, func(s *v1alpha1.MatrixOneClusterSpec) {
+			s.CNGroups = []v1alpha1.CNGroup{{Name: "tp", CNSetSpec: *s.TP}}
+			s.TP = nil
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated := tc.old.DeepCopy()
+			tc.edit(&updated.Spec)
+			_, err := validator.ValidateUpdate(ctx, tc.old, updated)
+			assertPodSetValidationField(t, err, tc.field)
+		})
+	}
 }
