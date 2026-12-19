@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -86,22 +86,20 @@ service-address = "${ADDR}:{{ .LogtailPort }}"
 EOF
 sed -i "/\[{{ .ConfigAlias }}.LogtailServer\]/r ${ltc}" ${conf}
 
-# there is a chance that the dns is not yet added to kubedns and the
-# server will crash, wait before myself to be resolvable
-elapseTime=0
-period=1
-threshold=30
+# An early NXDOMAIN can be cached for 30 seconds after pod creation.
+# Keep a bounded number of probes and check the final response before failing.
+attempts=0
 while true; do
-    sleep ${period}
-    elapseTime=$(( elapseTime+period ))
-    if [ ${elapseTime} -ge ${threshold} ]; then
-        echo "waiting for dns resolvable timeout" >&2 && exit 1
-    fi
-    if nslookup ${ADDR} >/dev/null; then
+    sleep 1
+    attempts=$(( attempts+1 ))
+    if nslookup "${ADDR}" >/dev/null; then
         break
-    else
-        echo "waiting pod dns name ${ADDR} resolvable" >&2
     fi
+    if [ "${attempts}" -ge 60 ]; then
+        echo "waiting for dns resolvable timeout" >&2
+        exit 1
+    fi
+    echo "waiting pod dns name ${ADDR} resolvable" >&2
 done
 {{ if .EnableMemoryBinPath }}
 MO_BIN=${MO_BIN_PATH}/mo-service
