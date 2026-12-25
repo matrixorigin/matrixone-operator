@@ -42,7 +42,7 @@ SQL-client and monitoring peers. It does not certify connectivity from those pee
 A platform policy should explicitly describe its own trusted peers and clients.
 CN service requirements include pipeline TCP/6002, lock TCP/6003, query TCP/6004,
 Gossip **TCP and UDP/6005**, shard TCP/6006, SQL TCP/6001 and metrics TCP/7001
-(subject to the rendered configuration). An omitted protocol means TCP, not
+for the default configuration. Migration checks these fixed numeric ports even when a deployment changes its listeners. An omitted protocol means TCP, not
 both TCP and UDP. Python enable/disable must neither add grants to these ports
 nor start selecting previously non-isolated CN Pods.
 
@@ -51,10 +51,19 @@ platform policies; trusted traffic, untrusted denial and Gossip behavior must
 be unchanged when Python is toggled. Unit rendering tests alone are not CNI
 verification.
 
+## Upgrading existing installations
+
+Install the CRDs and RBAC before rolling out the Operator, including when
+Python is disabled or Helm uses `rbac.create=false`. The controller watches
+NetworkPolicies at startup and needs get, list, watch, patch and delete in
+each managed namespace. Wait for all webhook endpoints to serve the new
+version before installing the webhook configuration. Both `mcnpool.kb.io`
+and `vcnpool.kb.io` fail closed and can block writes during a mixed rollout.
+
 Run the CNI contract probe against an explicitly selected disposable cluster:
 
 ```sh
-python3 hack/test-udf-network-policy.py --kubeconfig /path/to/kubeconfig \
+python3 hack/test-udf-network-policy.py --kubeconfig /path/to/kubeconfig --context disposable \
   --image registry/worker@sha256:<digest>
 ```
 

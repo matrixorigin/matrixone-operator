@@ -26,10 +26,8 @@ rules:
       - get
       - list
       - watch
-      - create
-      - update
-      - delete
       - patch
+      - delete
   - apiGroups:
       - ""
     resources:

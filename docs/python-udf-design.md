@@ -45,8 +45,9 @@ immutable image digest, and CPU/memory limits. The image supplies Python,
 PyArrow, the matching timezone data, worker code and `/usr/bin/tini`.
 The rendered worker runs with UID/GID 1000. Digest syntax validation is not
 image-content authentication; image provenance remains the deployer's responsibility.
-Unsupported topology/launcher combinations and every explicitly supplied legacy
-demo sidecar field (including disabled or empty) are rejected. Image digests identify artifacts; compatibility is determined by
+Empty legacy sidecar objects written by older clients are accepted. Configured
+legacy sidecars and unsupported topology or launcher combinations are rejected.
+Image digests identify artifacts; compatibility is determined by
 the CN/worker contract, not by equal software version strings.
 
 The Operator owns the worker command, loopback bind, security context and status
@@ -135,7 +136,7 @@ an owned legacy object blocks migration; the controller never invents source
 authorization.
 
 See [networking](python-udf-networking.md) for the exact migration contract and
-platform peer responsibilities, including CN/TN SQL TCP/6001 and Gossip UDP/6005.
+platform peer responsibilities, including CN SQL TCP/6001 and Gossip UDP/6005.
 
 Install CRDs/webhooks and compatible CN readers/executors before opt-in. A worker
 or timezone/environment mismatch rejects Python before handler execution;
@@ -147,8 +148,7 @@ not understand the new policy is not an automatic downgrade/migration path.
 
 ## Evidence and rollout boundaries
 
-Operator `cd4cff5`, MO `0d4640af38` (executable code `37889f08b7`) were tested in
-single-node kind with Calico/Kruise, two CN Pods and real MinIO. The test matrix
+Historical integration testing used single-node kind with Calico/Kruise, two CN Pods and real MinIO. The test matrix
 included installed admission (34 cases), Python SQL BVT (352 cases on each CN),
 million-row scalar/vector correctness, cancellation, worker death, descendant
 reaping, environment mismatch/rollback, enable/disable, owner reclaim/new UID,
@@ -195,18 +195,3 @@ post-rollout validation, compare `SHOW BACKEND SERVERS` on each CN with the
 live CN Pod addresses and exercise account DDL before running the full suite.
 The worker route condition reports the Python handshake on current Pods.
 MatrixOne maintains the membership used for cluster-wide SQL separately.
-
-## Design review record
-
-The project owner authorized this staged implementation; this does not stand in
-for the broader production owner signoffs. This stage derives from the local
-Reviewed R8 design and its 2026-09-20 network-ownership amendment (source content
-SHA256 `e661dd0e16512bf51ffe161c8753f0d016637ec1fc8eec2b9ee273062d99ff79`).
-The repository copy here is the reviewable delivery contract for this stage.
-
-A separate GPT-6 medium design review (`gpt-6-astra`, medium, session
-`01a0bdea-62fc-7fb0-9a29-e39e7b8a85a5`) accepted the stage before these delivery
-changes, against Operator base `10aef15` and implementation `cd4cff5`. It required
-this versioned artifact, explicit dependency/evidence boundaries, and the
-repository-mandated copyright updates. Final implementation review is separate
-from that design decision.

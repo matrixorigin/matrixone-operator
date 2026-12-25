@@ -11,15 +11,17 @@ The corresponding Go tests exercise reconcile/selector/ownership decisions.
 import argparse
 import json
 import subprocess
+import sys
 import time
 import uuid
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--kubeconfig', required=True)
+parser.add_argument('--context', required=True)
 parser.add_argument('--image', required=True, help='Image containing python; use a pinned digest')
 args = parser.parse_args()
 namespace = 'udf-net-' + uuid.uuid4().hex[:10]
-base = ['kubectl', '--kubeconfig=' + args.kubeconfig, '--request-timeout=15s']
+base = ['kubectl', '--context=' + args.context, '--kubeconfig=' + args.kubeconfig, '--request-timeout=15s']
 
 
 def kubectl(*command, data=None):
@@ -38,7 +40,10 @@ def tcp(port,host):
  s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind((host,port));s.listen()
  def serve():
   while True:
-   c,_=s.accept();c.sendall(b"ok");c.close()
+   c,_=s.accept()
+   with c:
+    try:c.sendall(b"ok")
+    except OSError:pass
  threading.Thread(target=serve,daemon=True).start()
 for port in (6001,6002,6003,6004,6005,6006,7001):tcp(port,"0.0.0.0")
 tcp(50051,"127.0.0.1")
@@ -48,7 +53,7 @@ while True:
 '''
 probe = '''import socket,sys,json
 ip=sys.argv[1];out=[]
-for udp,port in ((False,6001),(True,6005),(False,50051)):
+for udp,port in [(False,p) for p in (6001,6002,6003,6004,6005,6006,7001)]+[(True,6005),(False,50051)]:
  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM if udp else socket.SOCK_STREAM);s.settimeout(0.5)
  try:
   s.connect((ip,port))
@@ -85,16 +90,21 @@ def check(label, address, trusted, untrusted):
     # CNI policy distribution is asynchronous. Convergence has a fixed deadline;
     # each observation uses new sockets. Once converged verify three fresh flows.
     deadline = time.monotonic() + 20
-    expected = [trusted, untrusted]
+    expected = [trusted, untrusted, [True]*9]
+
+    def observations():
+        return [observe('trusted', address), observe('untrusted', address), observe('cn', '127.0.0.1')]
+
     while True:
-        actual = [observe('trusted', address), observe('untrusted', address)]
+        actual = observations()
         if actual == expected:
             break
         if time.monotonic() >= deadline:
             raise AssertionError((label, expected, actual))
     for _ in range(3):
-        actual = [observe('trusted', address), observe('untrusted', address)]
-        assert actual == expected, (label, expected, actual)
+        actual = observations()
+        if actual != expected:
+            raise AssertionError((label, expected, actual))
     print(json.dumps({'phase': label, 'trusted': trusted, 'untrusted': untrusted}), flush=True)
 
 
@@ -106,18 +116,24 @@ try:
         apply(pod(name, name == 'trusted'))
     kubectl('-n', namespace, 'wait', '--for=condition=Ready', 'pod', '--all', '--timeout=30s')
     address = kubectl('-n', namespace, 'get', 'pod', 'cn', '-o', 'jsonpath={.status.podIP}')
-    check('fresh-no-python-policy', address, [True, True, False], [True, True, False])
+    check('fresh-no-python-policy', address, [True]*8 + [False], [True]*8 + [False])
     tcp = [{'port': port, 'protocol': 'TCP'} for port in (6001,6002,6003,6004,6005,6006,7001)]
     apply(policy('platform', [{'from': [{'podSelector': {'matchLabels': {'trusted': 'true'}}}],
                                'ports': tcp + [{'port': 6005, 'protocol': 'UDP'}]}]))
-    check('platform-preserved', address, [True, True, False], [False, False, False])
+    check('platform-preserved', address, [True]*8 + [False], [False]*9)
     apply(policy('legacy', [{'ports': tcp}]))
-    check('legacy-union-counterexample', address, [True, True, False], [True, False, False])
+    check('legacy-union-counterexample', address, [True]*8 + [False], [True]*7 + [False]*2)
     apply(policy('legacy', []))
-    check('migrated-zero-grant-anchor', address, [True, True, False], [False, False, False])
+    check('migrated-zero-grant-anchor', address, [True]*8 + [False], [False]*9)
     kubectl('-n', namespace, 'delete', 'networkpolicy', 'platform')
-    check('platform-deletion-stays-isolated', address, [False, False, False], [False, False, False])
+    check('platform-deletion-stays-isolated', address, [False]*9, [False]*9)
     print('PASS: TCP, UDP/6005, union, retained isolation, loopback exposure', flush=True)
 finally:
     if created:
-        kubectl('delete', 'namespace', namespace, '--wait=false')
+        failed = sys.exc_info()[0] is not None
+        try:
+            kubectl('delete', 'namespace', namespace, '--wait=false')
+        except subprocess.SubprocessError as error:
+            if not failed:
+                raise
+            print(f'Cleanup failed for {namespace}: {error}', file=sys.stderr)

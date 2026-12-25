@@ -14,7 +14,7 @@ spec:
     topology: paired
     launcher: python-image
     worker:
-      image: matrixorigin/mo-python-udf-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      image: matrixorigin/mo-python-udf-worker@sha256:REPLACE_WITH_WORKER_DIGEST
       resources:
         limits:
           cpu: "1"
@@ -40,7 +40,7 @@ spec:
       size: 10Gi
   cnGroups:
   - name: tp
-    # Allow CN connections and lock ownership to drain during worker rollouts.
+    # Drain CN connections. The v4.2.0 feature gates do not enable lock migration.
     scalingConfig:
       storeDrainEnabled: true
       storeDrainTimeout: 5m
