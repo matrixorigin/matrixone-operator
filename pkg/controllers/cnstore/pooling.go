@@ -93,7 +93,7 @@ func (c *withCNSet) poolingCNReconcile(ctx *recon.Context[*corev1.Pod]) error {
 	case v1alpha1.CNPodPhaseBound, v1alpha1.CNPodPhaseIdle:
 		return c.patchCNReadiness(ctx, corev1.ConditionTrue, messageCNStoreReady)
 	case v1alpha1.CNPodPhaseUnknown:
-		if ready {
+		if ready && (!c.pythonUDFEnabled(pod) || common.UDFWorkerReady(pod)) {
 			err := ctx.Patch(pod, func() error {
 				pod.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseIdle
 				return nil

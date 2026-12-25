@@ -205,6 +205,10 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		desired.Spec.Replicas = specReplicas
 		// Remove both current metadata and legacy overlay markers when this
 		// revision becomes current again.
+		if desired.Labels == nil {
+			desired.Labels = map[string]string{}
+		}
+		desired.Labels[v1alpha1.PoolNameLabel] = p.Name
 		delete(desired.Labels, v1alpha1.PodOutdatedLabel)
 		if desired.Spec.Overlay.PodLabels != nil {
 			delete(desired.Spec.Overlay.PodLabels, v1alpha1.PodOutdatedLabel)
@@ -461,6 +465,7 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 		if cnSet.Labels == nil {
 			cnSet.Labels = map[string]string{}
 		}
+		cnSet.Labels[v1alpha1.PoolNameLabel] = ctx.Obj.Name
 		cnSet.Labels[v1alpha1.PodOutdatedLabel] = "y"
 		// Lifecycle state belongs to controller metadata, not user overlay.
 		if cnSet.Spec.Overlay != nil {

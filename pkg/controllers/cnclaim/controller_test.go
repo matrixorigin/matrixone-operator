@@ -725,3 +725,33 @@ func TestSourceDrainRequiresLiveOwnership(t *testing.T) {
 	_, err = actor.sourceReassigned(ctx, src)
 	g.Expect(err).To(HaveOccurred())
 }
+
+func TestNamedPythonPodBinding(t *testing.T) {
+	claim := &v1alpha1.CNClaim{}
+	claim.Name = "new"
+	ctx := reconfake.NewContext(claim, newFakeClient(claim), nil)
+	pod := &corev1.Pod{}
+	pod.Labels = map[string]string{v1alpha1.UDFWorkerEnabledLabel: v1alpha1.UDFWorkerEnabledValue, v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseIdle}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: v1alpha1.ContainerUDFWorker, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.Pod)
+		want   bool
+	}{
+		{"fresh", func(*corev1.Pod) {}, true},
+		{"bound", func(p *corev1.Pod) { p.Labels[v1alpha1.PodClaimedByLabel] = "old" }, false},
+		{"used", func(p *corev1.Pod) { p.Labels[v1alpha1.PodLastOwnerLabel] = "" }, false},
+		{"reclaim", func(p *corev1.Pod) { p.Annotations = map[string]string{v1alpha1.DeleteOnReclaimAnno: "y"} }, false},
+		{"draining", func(p *corev1.Pod) { p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseDraining }, false},
+		{"starting", func(p *corev1.Pod) { p.Status.ContainerStatuses[0].Ready = false }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pod.DeepCopy()
+			tc.mutate(p)
+			ok, err := (&Actor{}).canBind(ctx, p)
+			if err != nil || ok != tc.want {
+				t.Fatalf("canBind=%t, err=%v", ok, err)
+			}
+		})
+	}
+}

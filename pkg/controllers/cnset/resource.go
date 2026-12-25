@@ -202,6 +202,11 @@ func syncPodMeta(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet) error {
 		}
 		cs.Spec.Template.Labels[v1alpha1.PoolNameLabel] = poolName
 		cs.Spec.Template.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseUnknown
+	}
+	if cn.Spec.PodManagementPolicy != nil && *cn.Spec.PodManagementPolicy == v1alpha1.PodManagementPolicyPooling {
+		if cs.Spec.Template.Labels == nil {
+			cs.Spec.Template.Labels = map[string]string{}
+		}
 		_, outdated := cn.Labels[v1alpha1.PodOutdatedLabel]
 		if cn.Spec.Overlay != nil {
 			// Preserve a legacy disabled pool's exclusion until its controller
@@ -297,6 +302,8 @@ func syncPodSpec(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet, sp v1alpha1.Sh
 		// account.
 		specRef.HostNetwork = false
 		specRef.HostPID = false
+		specRef.HostIPC = false
+		specRef.DeprecatedServiceAccount = ""
 		specRef.ShareProcessNamespace = nil
 		specRef.InitContainers = nil
 		specRef.SecurityContext = nil

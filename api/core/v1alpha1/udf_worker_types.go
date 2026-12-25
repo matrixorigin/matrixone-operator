@@ -20,9 +20,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"strings"
+	"regexp"
 	"time"
-	"unicode"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -376,19 +375,11 @@ func UDFWorkerPolicyGeneration(policy *UDFWorkerPolicy) string {
 // Kubernetes workload. A tag plus an arbitrary "@sha256:" suffix is not an
 // immutable identity; the digest must contain exactly 32 bytes of hex data.
 func IsImmutableImageDigest(image string) bool {
-	const prefix = "@sha256:"
-	if image == "" || strings.IndexFunc(image, unicode.IsSpace) >= 0 {
-		return false
-	}
-	index := strings.LastIndex(image, prefix)
-	if index <= 0 || strings.Count(image, prefix) != 1 || len(image)-index-len(prefix) != hex.EncodedLen(sha256DigestBytes) {
-		return false
-	}
-	_, err := hex.DecodeString(image[index+len(prefix):])
-	return err == nil
+	return immutableImage.MatchString(image)
 }
 
-const sha256DigestBytes = 32
+// Allow a registry with optional port, repository components and an optional tag.
+var immutableImage = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]+)?/)?(?:[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*/)*[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})?@sha256:[a-f0-9]{64}$`)
 
 func (p *UDFWorkerPolicy) IsEnabled() bool {
 	return p != nil && p.Enabled

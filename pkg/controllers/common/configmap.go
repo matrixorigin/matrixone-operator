@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"strings"
 
+	"maps"
+
 	"github.com/blang/semver/v4"
 	"github.com/cespare/xxhash"
 	"github.com/go-errors/errors"
@@ -28,7 +30,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/klog"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -103,11 +104,10 @@ func ensureConfigMap(kubeCli recon.KubeClient, desired *corev1.ConfigMap) (strin
 			if withDigest(key, v) && configInUse(key, podList.Items) {
 				// append item that is still in use
 				c.Data[key] = v
-			} else {
-				// log roll-out event to track configmap changes
-				klog.Infof("config key %s is not in use, will be deleted. configmap %s/%s, value: %s",
-					key, c.Namespace, c.Name, v)
 			}
+		}
+		if maps.Equal(old.Data, c.Data) && maps.Equal(old.Labels, c.Labels) {
+			return old.Name, nil
 		}
 		err = kubeCli.Update(c)
 	} else {
@@ -127,7 +127,9 @@ func ensureConfigMapLegacy(kubeCli recon.KubeClient, currentCm string, desired *
 	}
 	// config digest not changed
 	if desiredName == currentCm {
-		return currentCm, nil
+		if exists, err := kubeCli.Exist(client.ObjectKey{Namespace: desired.Namespace, Name: desiredName}, &corev1.ConfigMap{}); err != nil || exists {
+			return currentCm, err
+		}
 	}
 	// otherwise ensure the configmap exists
 	c := desired.DeepCopy()

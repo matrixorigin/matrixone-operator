@@ -17,6 +17,8 @@ package common
 import (
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
 	"github.com/openkruise/kruise-api/apps/pub"
 	kruisev1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
@@ -47,9 +49,9 @@ func ValidateUDFWorkerPodOverlay(overlay *v1alpha1.Overlay) error {
 		return fmt.Errorf("PythonEnabledCNSetDisallowsSharedProcessNamespace")
 	case len(overlay.Volumes) > 0:
 		return fmt.Errorf("PythonEnabledCNSetDisallowsOverlayVolumes")
-	case overlay.InitContainers != nil:
+	case len(overlay.InitContainers) > 0:
 		return fmt.Errorf("PythonEnabledCNSetDisallowsOverlayInitContainers")
-	case overlay.SecurityContext != nil:
+	case overlay.SecurityContext != nil || overlay.MainContainerOverlay.SecurityContext != nil:
 		return fmt.Errorf("PythonEnabledCNSetDisallowsOverlaySecurityContext")
 	case overlay.ServiceAccountName != "":
 		return fmt.Errorf("PythonEnabledCNSetDisallowsOverlayServiceAccount")
@@ -116,4 +118,14 @@ func IsUDFWorkerControllerOwnedPodAnnotation(key string) bool {
 	default:
 		return false
 	}
+}
+
+// UDFWorkerReady checks the paired container before offering a Pod to a claim.
+func UDFWorkerReady(pod *corev1.Pod) bool {
+	for _, s := range pod.Status.ContainerStatuses {
+		if s.Name == v1alpha1.ContainerUDFWorker {
+			return s.Ready && s.State.Running != nil
+		}
+	}
+	return false
 }

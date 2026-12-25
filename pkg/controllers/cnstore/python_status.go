@@ -19,12 +19,15 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"reflect"
+	"time"
+
 	"github.com/go-errors/errors"
-	recon "github.com/matrixorigin/controller-runtime/pkg/reconciler"
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
 	"github.com/matrixorigin/matrixone-operator/pkg/querycli"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog"
 )
 
 const pythonLanguage = "python"
@@ -40,11 +43,32 @@ func (c *withCNSet) queryPythonUDFStatus(ctx context.Context, pod *corev1.Pod, a
 	}
 	observed, err := c.queryCli.GetPythonUdfStatus(ctx, address)
 	if err != nil {
+		klog.V(4).Infof("Python status query failed for %s: %v", pod.Name, err)
 		return status
 	}
 	if err := validatePythonUDFStatusBounds(observed); err != nil {
+		klog.V(4).Infof("Invalid Python status for %s: %v", pod.Name, err)
 		status.ErrorClass = v1alpha1.UDFWorkerStatusErrorInvalid
 		status.Reason = v1alpha1.UDFWorkerStatusReasonInvalid
+		return status
+	}
+	status.ObservedAt = metav1.Now()
+	expectedUID := v1alpha1.GetCNPodUUID(pod)
+	expectedGeneration := v1alpha1.UDFWorkerPolicyGeneration(c.cn.Spec.UDFWorker)
+	if observed.CNUUID != expectedUID || status.Generation != expectedGeneration || observed.Language != pythonLanguage ||
+		!observed.Enabled || !observed.AllowUnisolated ||
+		(observed.Ready && observed.LeaseEpoch == 0) ||
+		(observed.Ready && observed.ErrorClass != "") || (!observed.Ready && observed.ErrorClass == "") {
+
+		status.ErrorClass = v1alpha1.UDFWorkerStatusErrorInvalid
+		status.Reason = v1alpha1.UDFWorkerStatusReasonInvalid
+		if observed.CNUUID != expectedUID || status.Generation != expectedGeneration {
+			status.ErrorClass = v1alpha1.UDFWorkerStatusErrorIdentityMismatch
+			status.Reason = v1alpha1.UDFWorkerStatusReasonIdentityMismatch
+		} else if !observed.Enabled || !observed.AllowUnisolated {
+			status.ErrorClass = v1alpha1.UDFWorkerStatusErrorPolicyMismatch
+			status.Reason = v1alpha1.UDFWorkerStatusReasonPolicyMismatch
+		}
 		return status
 	}
 	status.CNUUID = observed.CNUUID
@@ -68,26 +92,6 @@ func (c *withCNSet) queryPythonUDFStatus(ctx context.Context, pod *corev1.Pod, a
 	status.LeaseEpoch = observed.LeaseEpoch
 	status.Modes = append([]string(nil), observed.Modes...)
 	status.NullPolicies = append([]string(nil), observed.NullPolicies...)
-	status.Generation = pod.Annotations[v1alpha1.UDFWorkerGenerationAnno]
-	status.ObservedAt = metav1.Now()
-
-	expectedUID := v1alpha1.GetCNPodUUID(pod)
-	expectedGeneration := v1alpha1.UDFWorkerPolicyGeneration(c.cn.Spec.UDFWorker)
-	if observed.CNUUID != expectedUID || status.Generation != expectedGeneration || observed.Language != pythonLanguage ||
-		!observed.Enabled || !observed.AllowUnisolated ||
-		(observed.Ready && observed.LeaseEpoch == 0) ||
-		(observed.Ready && observed.ErrorClass != "") {
-		status.Ready = false
-		status.ErrorClass = v1alpha1.UDFWorkerStatusErrorInvalid
-		status.Reason = v1alpha1.UDFWorkerStatusReasonInvalid
-		if observed.CNUUID != expectedUID || status.Generation != expectedGeneration {
-			status.ErrorClass = v1alpha1.UDFWorkerStatusErrorIdentityMismatch
-			status.Reason = v1alpha1.UDFWorkerStatusReasonIdentityMismatch
-		} else if !observed.Enabled || !observed.AllowUnisolated {
-			status.ErrorClass = v1alpha1.UDFWorkerStatusErrorPolicyMismatch
-			status.Reason = v1alpha1.UDFWorkerStatusReasonPolicyMismatch
-		}
-	}
 	return status
 }
 
@@ -156,15 +160,18 @@ func (c *withCNSet) unavailablePythonUDFStatus(pod *corev1.Pod) v1alpha1.UDFWork
 	return status
 }
 
-func (c *withCNSet) patchPythonUDFStatus(ctx *recon.Context[*corev1.Pod], status v1alpha1.UDFWorkerPodStatus) error {
+func (c *withCNSet) setPythonUDFStatus(pod *corev1.Pod, status v1alpha1.UDFWorkerPodStatus) error {
 	if c.cn == nil || !c.cn.Spec.UDFWorker.IsEnabled() {
-		if _, ok := ctx.Obj.Annotations[v1alpha1.UDFWorkerStatusAnno]; !ok {
+		delete(pod.Annotations, v1alpha1.UDFWorkerStatusAnno)
+		return nil
+	}
+	var prev v1alpha1.UDFWorkerPodStatus
+	if json.Unmarshal([]byte(pod.Annotations[v1alpha1.UDFWorkerStatusAnno]), &prev) == nil {
+		age := status.ObservedAt.Sub(prev.ObservedAt.Time)
+		prev.ObservedAt = status.ObservedAt
+		if age >= 0 && age < time.Minute && reflect.DeepEqual(prev, status) {
 			return nil
 		}
-		return ctx.Patch(ctx.Obj, func() error {
-			delete(ctx.Obj.Annotations, v1alpha1.UDFWorkerStatusAnno)
-			return nil
-		})
 	}
 	payload, err := json.Marshal(status)
 	if err != nil {
@@ -177,6 +184,7 @@ func (c *withCNSet) patchPythonUDFStatus(ctx *recon.Context[*corev1.Pod], status
 		// size into a stale-capability bug.
 		status = v1alpha1.UDFWorkerPodStatus{
 			PodUID:     status.PodUID,
+			CNUUID:     v1alpha1.GetCNPodUUID(pod),
 			Generation: status.Generation,
 			Ready:      false,
 			ErrorClass: v1alpha1.UDFWorkerStatusErrorInvalid,
@@ -188,11 +196,9 @@ func (c *withCNSet) patchPythonUDFStatus(ctx *recon.Context[*corev1.Pod], status
 			return errors.WrapPrefix(err, "marshal bounded Python UDF status", 0)
 		}
 	}
-	return ctx.Patch(ctx.Obj, func() error {
-		if ctx.Obj.Annotations == nil {
-			ctx.Obj.Annotations = map[string]string{}
-		}
-		ctx.Obj.Annotations[v1alpha1.UDFWorkerStatusAnno] = string(payload)
-		return nil
-	})
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[v1alpha1.UDFWorkerStatusAnno] = string(payload)
+	return nil
 }

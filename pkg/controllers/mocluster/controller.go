@@ -131,6 +131,9 @@ func (r *MatrixOneClusterActor) Up(ctx *recon.Context[*v1alpha1.MatrixOneCluster
 		cnGroups = append(cnGroups, v1alpha1.CNGroup{Name: "ap", CNSetSpec: *mo.Spec.AP})
 	}
 	if err := validateUDFWorkerSources(mo, cnGroups); err != nil {
+		syncUDFWorkerClusterStatus(mo, cnGroups, nil, nil)
+		setClusterUDFWorkerCondition(mo, &mo.Status.UDFWorker, v1alpha1.UDFWorkerConditionRouteReady, metav1.ConditionFalse, "InvalidConfiguration", "Python worker configuration failed validation")
+		setClusterUDFWorkerCondition(mo, &mo.Status.UDFWorker, v1alpha1.UDFWorkerConditionDegraded, metav1.ConditionTrue, "InvalidConfiguration", "Python worker configuration failed validation")
 		return nil, errors.WrapPrefix(err, "invalid Python UDF worker configuration", 0)
 	}
 
@@ -194,6 +197,10 @@ func (r *MatrixOneClusterActor) Up(ctx *recon.Context[*v1alpha1.MatrixOneCluster
 			// CNSet reconciliation and CNPool hashing see the same typed value.
 			if mo.Spec.UDFWorker != nil {
 				tpl.Spec.UDFWorker = mo.Spec.UDFWorker.DeepCopy()
+				if p := tpl.Spec.UDFWorker; p.IsEnabled() {
+					p.Worker.Port = p.EffectivePort()
+					p.Worker.ImagePullPolicy = p.EffectiveImagePullPolicy()
+				}
 			} else {
 				tpl.Spec.UDFWorker = nil
 			}
@@ -331,6 +338,9 @@ func (r *MatrixOneClusterActor) Up(ctx *recon.Context[*v1alpha1.MatrixOneCluster
 			}
 			mo.Status.Host = firstCN.Status.Host
 			mo.Status.Port = firstCN.Status.Port
+		}
+		if cond := findUDFWorkerCondition(mo.Status.UDFWorker.Conditions, v1alpha1.UDFWorkerConditionDegraded); cond != nil && cond.Reason == "CNSetStatusIncomplete" {
+			return nil, recon.ErrReSync("waiting for current CNSet worker status", resyncAfter)
 		}
 		return nil, nil
 	}

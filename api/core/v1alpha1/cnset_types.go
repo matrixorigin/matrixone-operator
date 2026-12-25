@@ -113,7 +113,7 @@ type ConfigThatChangeCNSpec struct {
 	// provide a stable rejection for old manifests; it is never rendered.
 	// +optional
 	// Deprecated: use UDFWorker.
-	PythonUdfSidecar *PythonUdfSidecar `json:"pythonUdfSidecar,omitempty"`
+	PythonUdfSidecar PythonUdfSidecar `json:"pythonUdfSidecar,omitempty"`
 }
 
 // ValidateUDFWorkerConfiguration is the controller-side fail-closed check for
@@ -124,7 +124,7 @@ func (s *CNSetSpec) ValidateUDFWorkerConfiguration() error {
 	if s == nil {
 		return nil
 	}
-	if s.PythonUdfSidecar != nil {
+	if !s.PythonUdfSidecar.IsZero() {
 		return fmt.Errorf("LegacyPythonUdfSidecarUnsupported: recreate the function with spec.udfWorker")
 	}
 	if s.Config != nil && s.Config.Get("cn", "python-udf-client") != nil {
@@ -192,6 +192,12 @@ type PythonUdfSidecar struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	Overlay *MainContainerOverlay `json:"overlay,omitempty"`
+}
+
+// IsZero includes the empty resources object serialized by older clients.
+func (s PythonUdfSidecar) IsZero() bool {
+	return !s.Enabled && s.Image == "" && s.Port == 0 && s.Overlay == nil &&
+		len(s.Resources.Requests)+len(s.Resources.Limits)+len(s.Resources.Claims) == 0
 }
 
 type CNLabel struct {

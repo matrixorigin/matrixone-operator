@@ -169,7 +169,16 @@ func (r *Actor) selectCN(ctx *recon.Context[*v1alpha1.CNClaim], orphans []corev1
 		if len(orphans) > 1 {
 			ctx.Log.Info("multiple orphan CN bound to 1 claim", "count", len(orphans), "claimName", c.Name)
 		}
-		return &orphans[0], nil
+		for i := range orphans {
+			ok, err := r.canBind(ctx, &orphans[i])
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return &orphans[i], nil
+			}
+		}
+		return nil, nil
 	}
 
 	// ordinary case: no orphans, try claim an idle CN
@@ -210,6 +219,13 @@ func (r *Actor) selectCN(ctx *recon.Context[*v1alpha1.CNClaim], orphans []corev1
 		if reserved[pod.Name] || pod.Labels[v1alpha1.PodClaimedByLabel] != "" || pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
+		ok, err := r.canBind(ctx, pod)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
 		if err := r.ensureOwnership(ctx, pod); err != nil {
 			if apierrors.IsConflict(err) {
 				ctx.Log.Info("CN pod is not up to date, try next", "podName", pod.Name)
@@ -224,11 +240,35 @@ func (r *Actor) selectCN(ctx *recon.Context[*v1alpha1.CNClaim], orphans []corev1
 	return nil, nil
 }
 
+func (r *Actor) canBind(ctx *recon.Context[*v1alpha1.CNClaim], pod *corev1.Pod) (bool, error) {
+	phase := pod.Labels[v1alpha1.CNPodPhaseLabel]
+	_, reclaim := pod.Annotations[v1alpha1.DeleteOnReclaimAnno]
+	if reclaim || pod.DeletionTimestamp != nil || phase == v1alpha1.CNPodPhaseDraining || phase == v1alpha1.CNPodPhaseTerminating || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		return false, nil
+	}
+	python, err := r.isUDFWorkerPod(ctx, pod)
+	if err != nil {
+		return false, err
+	}
+	if !python {
+		return true, nil
+	}
+	owner := pod.Labels[v1alpha1.PodClaimedByLabel]
+	_, used := pod.Labels[v1alpha1.PodLastOwnerLabel]
+	_, outdated := pod.Labels[v1alpha1.PodOutdatedLabel]
+	return !used && common.UDFWorkerReady(pod) && (owner == ctx.Obj.Name || (owner == "" && phase == v1alpha1.CNPodPhaseIdle && !outdated)), nil
+}
+
 func (r *Actor) ensureOwnership(ctx *recon.Context[*v1alpha1.CNClaim], pod *corev1.Pod) error {
 	c := ctx.Obj
+	if pod.Labels == nil {
+		pod.Labels = map[string]string{}
+	}
 	if c.Spec.AdditionalPodLabels != nil {
 		for k, v := range c.Spec.AdditionalPodLabels {
-			pod.Labels[k] = v
+			if !common.IsUDFWorkerControllerOwnedPodLabel(k) {
+				pod.Labels[k] = v
+			}
 		}
 	}
 	pod.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseBound
@@ -336,6 +376,13 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNClaim]) error {
 		c.Status.Phase = v1alpha1.CNClaimPhaseLost
 		return nil
 	}
+	ok, err := r.canBind(ctx, pod)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return recon.ErrReSync("CN Pod unavailable for binding", retryPatchInterval)
+	}
 	if err := r.ensureOwnership(ctx, pod); err != nil {
 		return errors.Wrap(err, 0)
 	}
@@ -398,7 +445,9 @@ func (r *Actor) reclaimCN(ctx *recon.Context[*v1alpha1.CNClaim], pod *corev1.Pod
 		}
 		if c.Spec.AdditionalPodLabels != nil {
 			for k := range c.Spec.AdditionalPodLabels {
-				delete(pod.Labels, k)
+				if !common.IsUDFWorkerControllerOwnedPodLabel(k) {
+					delete(pod.Labels, k)
+				}
 			}
 		}
 		if pod.Annotations == nil {
@@ -490,10 +539,14 @@ func transferPodOwnership(
 		}
 
 		for key := range from.Spec.AdditionalPodLabels {
-			delete(pod.Labels, key)
+			if !common.IsUDFWorkerControllerOwnedPodLabel(key) {
+				delete(pod.Labels, key)
+			}
 		}
 		for key, value := range to.Spec.AdditionalPodLabels {
-			pod.Labels[key] = value
+			if !common.IsUDFWorkerControllerOwnedPodLabel(key) {
+				pod.Labels[key] = value
+			}
 		}
 
 		pod.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseBound

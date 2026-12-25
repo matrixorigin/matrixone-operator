@@ -298,8 +298,15 @@ func syncUDFWorkerStatusWithPods(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet
 	} else {
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionRouteReady, metav1.ConditionFalse,
 			"CapabilityNotReady", "Python route remains closed until configuration and every CN-local Gateway handshake are observed")
+		reason := capability.reason
+		if capability.ready {
+			reason = "ConfigNotReady"
+			if !provisioned {
+				reason = "WorkerNotProvisioned"
+			}
+		}
 		setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionDegraded, metav1.ConditionTrue,
-			capability.reason, "ordinary CN readiness is independent of the Python capability condition")
+			reason, "ordinary CN readiness is independent of the Python capability condition")
 	}
 	setUDFWorkerCondition(cn, status, v1alpha1.UDFWorkerConditionDraining, metav1.ConditionFalse,
 		"NoDrainRequested", "the CNSet is not draining its Python UDF worker")
@@ -418,9 +425,9 @@ func hasAuthoritativeUDFWorker(policy *v1alpha1.UDFWorkerPolicy, cs *kruisev1alp
 		return false
 	}
 	podSpec := cs.Spec.Template.Spec
-	if podSpec.HostNetwork || podSpec.HostPID ||
+	if podSpec.HostNetwork || podSpec.HostPID || podSpec.HostIPC || podSpec.DeprecatedServiceAccount != "" ||
 		(podSpec.ShareProcessNamespace != nil && *podSpec.ShareProcessNamespace) ||
-		podSpec.InitContainers != nil ||
+		len(podSpec.InitContainers) > 0 ||
 		(podSpec.SecurityContext != nil && !equality.Semantic.DeepEqual(podSpec.SecurityContext, &corev1.PodSecurityContext{})) ||
 		podSpec.ServiceAccountName != "" || podSpec.RuntimeClassName != nil {
 		return false
@@ -455,6 +462,14 @@ func hasAuthoritativeUDFWorker(policy *v1alpha1.UDFWorkerPolicy, cs *kruisev1alp
 		}
 	}
 	expected := authoritativeUDFWorkerContainer(policy)
+	// Kubernetes rounds resource quantities up to milli precision on admission.
+	// Compare only after reproducing that normalization on our private copy.
+	for _, resources := range []corev1.ResourceList{expected.Resources.Requests, expected.Resources.Limits} {
+		for key, q := range resources {
+			q.RoundUp(-3)
+			resources[key] = q
+		}
+	}
 	return equality.Semantic.DeepEqual(*worker, expected)
 }
 

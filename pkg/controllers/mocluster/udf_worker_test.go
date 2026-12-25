@@ -155,6 +155,12 @@ func TestMatrixOneClusterPropagatesUDFPolicyWithoutOverlayClusterLabel(t *testin
 	if err := cli.Get(context.Background(), types.NamespacedName{Namespace: mo.Namespace, Name: "cluster-tp"}, cn); err != nil {
 		t.Fatal(err)
 	}
+	if policy.Worker.Port != 0 || policy.Worker.ImagePullPolicy != "" {
+		t.Fatal("parent policy was mutated")
+	}
+	policy = policy.DeepCopy()
+	policy.Worker.Port = v1alpha1.ContainerUDFWorkerDefaultPort
+	policy.Worker.ImagePullPolicy = corev1.PullIfNotPresent
 	if !reflect.DeepEqual(cn.Spec.UDFWorker, policy) {
 		t.Fatalf("generated CNSet policy = %#v, want %#v", cn.Spec.UDFWorker, policy)
 	}

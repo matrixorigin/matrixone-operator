@@ -5,6 +5,12 @@
 // You may obtain a copy of the License at
 //
 //      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package cnset
 
@@ -15,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	reconfake "github.com/matrixorigin/controller-runtime/pkg/fake"
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
@@ -122,7 +130,7 @@ func TestSyncPodSpecRejectsRetiredPythonConfiguration(t *testing.T) {
 		{
 			name: "legacy sidecar",
 			spec: v1alpha1.CNSetSpec{ConfigThatChangeCNSpec: v1alpha1.ConfigThatChangeCNSpec{
-				PythonUdfSidecar: &v1alpha1.PythonUdfSidecar{},
+				PythonUdfSidecar: v1alpha1.PythonUdfSidecar{Enabled: true},
 			}},
 			want: "LegacyPythonUdfSidecarUnsupported",
 		},
@@ -752,4 +760,59 @@ func findUDFWorkerCondition(conditions []metav1.Condition, typ string) *metav1.C
 		}
 	}
 	return nil
+}
+
+func TestAdoptPreviouslyMountedCNConfig(t *testing.T) {
+	version := v1alpha1.LatestOpVersion.String()
+	cn := &v1alpha1.CNSet{ObjectMeta: metav1.ObjectMeta{Name: "cn", Namespace: "ns", UID: "my-cn"}}
+	cn.Spec.OperatorVersion = &version
+	cn.Spec.UDFWorker = cnSetUDFWorkerPolicyForTest()
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cn-cn-config", Namespace: "ns", Labels: common.SubResourceLabels(cn)}}
+	cs := &kruisev1alpha1.CloneSet{ObjectMeta: metav1.ObjectMeta{Name: setName(cn), Namespace: "ns", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(cn, v1alpha1.GroupVersion.WithKind("CNSet"))}}}
+	cs.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: common.ConfigVolume, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}}}}
+	cli := reconfake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(cm, cs).Build()
+	ctx := reconfake.NewContext(cn, cli, nil)
+	if err := ensureUDFWorkerConfigOwnership(ctx, cm); err == nil || !strings.Contains(err.Error(), "repaired") {
+		t.Fatalf("expected retry after adoption, got %v", err)
+	}
+	if err := ensureUDFWorkerConfigOwnership(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPausedWorkerIdentity(t *testing.T) {
+	current := &corev1.PodTemplateSpec{}
+	current.Annotations = map[string]string{common.ConfigSuffixAnno: "old"}
+	next := current.DeepCopy()
+	next.Spec.Containers = []corev1.Container{{Name: v1alpha1.ContainerUDFWorker}}
+	next.Annotations[common.ConfigSuffixAnno] = "new"
+	next.Annotations[v1alpha1.UDFWorkerGenerationAnno] = "new"
+	next.Labels = map[string]string{v1alpha1.UDFWorkerEnabledLabel: "y", v1alpha1.PodOutdatedLabel: "y"}
+	syncPausedTemplateMeta(current, next)
+	if current.Labels[v1alpha1.PodOutdatedLabel] != "y" || current.Labels[v1alpha1.UDFWorkerEnabledLabel] != "" || current.Annotations[common.ConfigSuffixAnno] != "old" || current.Annotations[v1alpha1.UDFWorkerGenerationAnno] != "" {
+		t.Fatal(current.ObjectMeta)
+	}
+}
+
+func TestCNPodWatchIgnoresStats(t *testing.T) {
+	old := &corev1.Pod{}
+	old.Labels = map[string]string{common.ComponentLabelKey: "CNSet", common.InstanceLabelKey: "test"}
+	next := old.DeepCopy()
+	next.Annotations = map[string]string{v1alpha1.StoreScoreAnno: "new"}
+	e := event.UpdateEvent{ObjectOld: old, ObjectNew: next}
+	if cnPodPredicate().Update(e) {
+		t.Fatal("score update reconciled CNSet")
+	}
+	next.Annotations[common.CNStateAnno] = "new"
+	if !cnPodPredicate().Update(e) {
+		t.Fatal("missed state change")
+	}
+	next.Status.Phase = corev1.PodFailed
+	if liveCNPod(next) {
+		t.Fatal("evicted Pod blocked cleanup")
+	}
+	next.Finalizers = []string{common.CNDrainingFinalizer}
+	if !liveCNPod(next) {
+		t.Fatal("draining Pod lost isolation")
+	}
 }

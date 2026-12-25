@@ -93,6 +93,10 @@ func TestQueryPythonUDFStatusRequiresCurrentRuntimePolicy(t *testing.T) {
 			wantReason: v1alpha1.UDFWorkerStatusReasonInvalid,
 		},
 		{
+			name:      "not ready without failure class",
+			status:    &querycli.PythonUDFStatus{CNUUID: expectedUID, Language: "python", Enabled: true, AllowUnisolated: true, LeaseEpoch: 42},
+			wantError: v1alpha1.UDFWorkerStatusErrorInvalid, wantReason: v1alpha1.UDFWorkerStatusReasonInvalid,
+		}, {
 			name: "invalid error class is rejected",
 			status: &querycli.PythonUDFStatus{
 				CNUUID: expectedUID, Language: "python", Enabled: true,
@@ -113,6 +117,9 @@ func TestQueryPythonUDFStatusRequiresCurrentRuntimePolicy(t *testing.T) {
 				cn:         cn,
 			}
 			got := c.queryPythonUDFStatus(context.Background(), testPod, "cn-0:6002")
+			if got.ErrorClass == v1alpha1.UDFWorkerStatusErrorInvalid && got.LeaseEpoch != 0 {
+				t.Fatal("invalid observation published capability fields")
+			}
 			if got.Ready != tt.wantReady {
 				t.Fatalf("ready = %v, want %v; status = %#v", got.Ready, tt.wantReady, got)
 			}

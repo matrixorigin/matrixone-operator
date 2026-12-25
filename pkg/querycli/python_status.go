@@ -176,6 +176,9 @@ func (m *pythonUDFStatusResponse) MarshalTo(data []byte) (int, error) {
 	return marshalPythonStatus(data, m)
 }
 func (m *pythonUDFStatusResponse) Unmarshal(data []byte) error {
+	if len(data) > maxPythonStatusRPCBytes {
+		return fmt.Errorf("Python status response exceeds %d bytes", maxPythonStatusRPCBytes)
+	}
 	return proto.Unmarshal(data, (*pythonUDFStatusResponseWire)(m))
 }
 

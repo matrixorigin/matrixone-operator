@@ -40,7 +40,7 @@ func defaultUDFWorkerPolicy(policy *v1alpha1.UDFWorkerPolicy) {
 func validateUDFWorkerPolicy(spec *v1alpha1.CNSetSpec, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
 
-	if spec.PythonUdfSidecar != nil {
+	if !spec.PythonUdfSidecar.IsZero() {
 		errs = append(errs, field.Forbidden(path.Child("pythonUdfSidecar"),
 			"LegacyPythonUdfSidecarUnsupported: recreate the function with spec.udfWorker"))
 	}
@@ -95,29 +95,30 @@ func validateUDFWorkerPolicy(spec *v1alpha1.CNSetSpec, path *field.Path) field.E
 	}
 
 	if !v1alpha1.IsImmutableImageDigest(policy.Worker.Image) {
-		errs = append(errs, field.Invalid(workerPath.Child("image"), policy.Worker.Image,
+		errs = append(errs, field.Invalid(workerPath.Child("worker", "image"), policy.Worker.Image,
 			"UDFWorkerImageMustUseDigest"))
 	}
 	if policy.Worker.Port != 0 && (policy.Worker.Port < 1 || policy.Worker.Port > 65535) {
-		errs = append(errs, field.Invalid(workerPath.Child("port"), policy.Worker.Port,
+		errs = append(errs, field.Invalid(workerPath.Child("worker", "port"), policy.Worker.Port,
 			"UDFWorkerPortOutOfRange"))
 	}
 	if v1alpha1.IsCNPodPortReservedForUDFWorker(policy.EffectivePort()) {
-		errs = append(errs, field.Invalid(workerPath.Child("port"), policy.EffectivePort(),
+		errs = append(errs, field.Invalid(workerPath.Child("worker", "port"), policy.EffectivePort(),
 			"UDFWorkerPortConflictsWithCN"))
 	}
 	if policy.Worker.ImagePullPolicy != "" && policy.Worker.ImagePullPolicy != "Always" &&
 		policy.Worker.ImagePullPolicy != "Never" && policy.Worker.ImagePullPolicy != "IfNotPresent" {
-		errs = append(errs, field.Invalid(workerPath.Child("imagePullPolicy"), policy.Worker.ImagePullPolicy,
+		errs = append(errs, field.Invalid(workerPath.Child("worker", "imagePullPolicy"), policy.Worker.ImagePullPolicy,
 			"UnsupportedUDFWorkerImagePullPolicy"))
 	}
 
+	errs = append(errs, validateResources(&policy.Worker.Resources, workerPath.Child("worker", "resources"))...)
 	if !v1alpha1.IsFinitePositiveQuantity(policy.Worker.Resources.Limits.Cpu()) {
-		errs = append(errs, field.Required(workerPath.Child("resources", "limits", "cpu"),
+		errs = append(errs, field.Required(workerPath.Child("worker", "resources", "limits", "cpu"),
 			"UDFWorkerResourceLimitsRequired"))
 	}
 	if !v1alpha1.IsFinitePositiveQuantity(policy.Worker.Resources.Limits.Memory()) {
-		errs = append(errs, field.Required(workerPath.Child("resources", "limits", "memory"),
+		errs = append(errs, field.Required(workerPath.Child("worker", "resources", "limits", "memory"),
 			"UDFWorkerResourceLimitsRequired"))
 	}
 	cpuLimit := policy.Worker.Resources.Limits.Cpu()
@@ -126,12 +127,12 @@ func validateUDFWorkerPolicy(spec *v1alpha1.CNSetSpec, path *field.Path) field.E
 		(policy.Worker.Resources.Requests.Cpu().Cmp(*cpuLimit) > 0 ||
 			policy.Worker.Resources.Requests.Memory().Cmp(*memoryLimit) > 0)
 	if limitsBelowRequests {
-		errs = append(errs, field.Invalid(workerPath.Child("resources"), policy.Worker.Resources,
+		errs = append(errs, field.Invalid(workerPath.Child("worker", "resources"), policy.Worker.Resources,
 			"UDFWorkerLimitBelowRequest"))
 	}
 	if !v1alpha1.IsFiniteNonNegativeQuantity(policy.Worker.Resources.Requests.Cpu()) ||
 		!v1alpha1.IsFiniteNonNegativeQuantity(policy.Worker.Resources.Requests.Memory()) {
-		errs = append(errs, field.Invalid(workerPath.Child("resources", "requests"), policy.Worker.Resources.Requests,
+		errs = append(errs, field.Invalid(workerPath.Child("worker", "resources", "requests"), policy.Worker.Resources.Requests,
 			"UDFWorkerRequestsOutOfRange"))
 	}
 	if len(policy.Worker.NodeSelector) != 0 || len(policy.Worker.Tolerations) != 0 || policy.Worker.ServiceAccountName != "" {
@@ -225,9 +226,12 @@ func validateUDFWorkerPodOverlay(spec *v1alpha1.CNSetSpec, path *field.Path, ena
 			errs = append(errs, field.Forbidden(path.Child("overlay", "volumes"),
 				"PythonEnabledCNSetDisallowsOverlayVolumes"))
 		}
-		if overlay.InitContainers != nil {
+		if len(overlay.InitContainers) > 0 {
 			errs = append(errs, field.Forbidden(path.Child("overlay", "initContainers"),
 				"PythonEnabledCNSetDisallowsOverlayInitContainers"))
+		}
+		if overlay.MainContainerOverlay.SecurityContext != nil {
+			errs = append(errs, field.Forbidden(path.Child("overlay", "mainContainerSecurityContext"), "PythonEnabledCNSetDisallowsOverlaySecurityContext"))
 		}
 		if overlay.SecurityContext != nil {
 			errs = append(errs, field.Forbidden(path.Child("overlay", "securityContext"),

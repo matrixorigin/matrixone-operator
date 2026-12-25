@@ -16,6 +16,10 @@ package cnstore
 
 import (
 	"testing"
+	"time"
+
+	reconfake "github.com/matrixorigin/controller-runtime/pkg/fake"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
 	"github.com/matrixorigin/matrixone-operator/pkg/controllers/common"
@@ -47,6 +51,40 @@ func TestAnnotationChangedExcludeStatsIgnoresControllerOwnedStats(t *testing.T) 
 			})
 			if got != tt.want {
 				t.Fatalf("predicate result = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeletingCNWithUnavailableLogSet(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing bool
+		age     time.Duration
+		wait    bool
+	}{
+		{"gone", true, time.Second, false}, {"retry", false, time.Second, true}, {"expired", false, 6 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := v1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := corev1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			deleted := metav1.NewTime(time.Now().Add(-tc.age))
+			cn := &v1alpha1.CNSet{ObjectMeta: metav1.ObjectMeta{Name: "cn", Namespace: "ns", DeletionTimestamp: &deleted, Finalizers: []string{"cleanup"}}}
+			cn.Deps.LogSet = &v1alpha1.LogSet{ObjectMeta: metav1.ObjectMeta{Name: "ls", Namespace: "ns"}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "ns", DeletionTimestamp: &deleted, Finalizers: []string{common.CNDrainingFinalizer, "keep"}, Labels: map[string]string{common.ComponentLabelKey: "CNSet", common.InstanceLabelKey: "cn"}}}
+			b := reconfake.KubeClientBuilder().WithScheme(scheme).WithObjects(cn, pod)
+			if !tc.missing {
+				b.WithObjects(cn.Deps.LogSet)
+			}
+			ctx := reconfake.NewContext(pod, b.Build(), nil)
+			err := (&Controller{}).OnDeleted(ctx)
+			if (err != nil) != tc.wait || (len(pod.Finalizers) == 2) != tc.wait {
+				t.Fatalf("err %v, finalizers %v", err, pod.Finalizers)
 			}
 		})
 	}

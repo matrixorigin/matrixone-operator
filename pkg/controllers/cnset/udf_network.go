@@ -1,10 +1,22 @@
 // Copyright 2026 Matrix Origin
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package cnset
 
 import (
 	"fmt"
+
 	recon "github.com/matrixorigin/controller-runtime/pkg/reconciler"
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
 	"github.com/matrixorigin/matrixone-operator/pkg/controllers/common"
@@ -53,9 +65,11 @@ func (c *Actor) syncUDFWorkerNetworkPolicy(ctx *recon.Context[*v1alpha1.CNSet]) 
 	if err := syncPodMeta(ctx.Obj, desired); err != nil {
 		return err
 	}
-	targets := []map[string]string{common.SubResourceLabels(ctx.Obj), desired.Spec.Template.Labels}
+	targets := []map[string]string{desired.Spec.Template.Labels}
 	for i := range pods.Items {
-		targets = append(targets, pods.Items[i].Labels)
+		if liveCNPod(&pods.Items[i]) {
+			targets = append(targets, pods.Items[i].Labels)
+		}
 	}
 	for _, target := range targets {
 		if !platformCNIngressCovered(policies.Items, legacy.Name, target) {
@@ -152,5 +166,21 @@ func (c *Actor) hasLiveCNPods(ctx *recon.Context[*v1alpha1.CNSet]) (bool, error)
 	if err := ctx.List(pods, client.InNamespace(ctx.Obj.Namespace), client.MatchingLabels(common.SubResourceLabels(ctx.Obj))); err != nil {
 		return false, err
 	}
-	return len(pods.Items) != 0, nil
+	for i := range pods.Items {
+		if liveCNPod(&pods.Items[i]) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func liveCNPod(pod *corev1.Pod) bool {
+	if pod.Status.Phase != corev1.PodFailed && pod.Status.Phase != corev1.PodSucceeded {
+		return true
+	}
+	for _, f := range pod.Finalizers {
+		if f == common.CNDrainingFinalizer {
+			return true
+		}
+	}
+	return false
 }

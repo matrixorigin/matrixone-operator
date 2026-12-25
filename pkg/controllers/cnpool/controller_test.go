@@ -708,3 +708,36 @@ func TestOrphanKeepsLegacyQuotaWithoutBlockingCurrent(t *testing.T) {
 		g.Expect(set.Spec.PodsToDelete).To(BeEmpty())
 	}
 }
+
+func TestUpgradePoolAtCapacity(t *testing.T) {
+	p := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: "ns", UID: "pool-uid"}}
+	p.Spec.Template.Image = "matrixone:1.2.0"
+	p.Spec.Strategy.ScaleStrategy.MaxIdle = 2
+	p.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(1))
+	cs, err := buildCNSet(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Revision produced by the pre-UDF controller with this template.
+	if cs.Name != "legacy-74c6dbdbd9" {
+		t.Fatalf("unexpected upgrade rollout: %s", cs.Name)
+	}
+	delete(cs.Labels, v1alpha1.PoolNameLabel)
+	cs.Spec.Overlay.PodLabels[v1alpha1.PoolNameLabel] = p.Name
+	cs.Status.LabelSelector = "set=old"
+	cs.Spec.Replicas = 2
+	pod := func(name, phase string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: p.Namespace, Labels: map[string]string{"set": "old", v1alpha1.CNPodPhaseLabel: phase}}}
+	}
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(p, cs, pod("healthy", v1alpha1.CNPodPhaseIdle), pod("old", v1alpha1.CNPodPhaseTerminating)).Build()
+	ctx := fake.NewContext(p, cli, nil)
+	if err := (&Actor{}).Sync(ctx); err == nil || !strings.Contains(err.Error(), "MaxPods") {
+		t.Fatalf("expected capacity requeue, got %v", err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cs), cs); err != nil {
+		t.Fatal(err)
+	}
+	if cs.Labels[v1alpha1.PoolNameLabel] != p.Name || cs.Spec.Replicas != 1 || len(cs.Spec.PodsToDelete) != 1 || cs.Spec.PodsToDelete[0] != "old" {
+		t.Fatalf("pool labels %v, replicas %d, deletions %v", cs.Labels, cs.Spec.Replicas, cs.Spec.PodsToDelete)
+	}
+}

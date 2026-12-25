@@ -43,7 +43,7 @@ func New() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	statusCli, err := (rpc.Config{MaxMessageSize: toml.ByteSize(maxPythonStatusRPCBytes)}).NewClient("", "query-service",
+	statusCli, err := (rpc.Config{MaxMessageSize: toml.ByteSize(maxPythonStatusRPCBytes)}).NewClient("", "python-status",
 		func() morpc.Message { return &pythonUDFStatusResponse{} })
 	if err != nil {
 		_ = queryCli.Close()

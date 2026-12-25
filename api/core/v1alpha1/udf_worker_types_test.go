@@ -5,6 +5,12 @@
 // You may obtain a copy of the License at
 //
 //      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package v1alpha1
 
@@ -214,6 +220,8 @@ func TestIsImmutableImageDigest(t *testing.T) {
 		"short digest":        "registry.example/udf-worker@sha256:" + strings.Repeat("a", 63),
 		"non hex digest":      "registry.example/udf-worker@sha256:" + strings.Repeat("g", 64),
 		"empty repository":    "@sha256:" + strings.Repeat("a", 64),
+		"duplicate separator": "other@" + valid,
+		"uppercase digest":    "registry/worker@sha256:" + strings.Repeat("A", 64),
 		"trailing characters": valid + "x",
 		"leading whitespace":  " " + valid,
 		"trailing whitespace": valid + " ",

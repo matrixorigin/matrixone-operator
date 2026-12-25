@@ -99,6 +99,13 @@ func TestEnsureConfigMapPreservesOwnershipMetadata(t *testing.T) {
 	if !metav1.IsControlledBy(got, owner) || got.UID != old.UID || got.ResourceVersion == "" {
 		t.Fatalf("ownership metadata changed: %#v", got.ObjectMeta)
 	}
+	rv := got.ResourceVersion
+	if _, err := ensureConfigMap(ctx, desired); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(got), got); err != nil || got.ResourceVersion != rv {
+		t.Fatalf("unchanged config rewritten: %s -> %s (%v)", rv, got.ResourceVersion, err)
+	}
 	if len(got.Finalizers) != 1 || got.Finalizers[0] != old.Finalizers[0] {
 		t.Fatalf("finalizers changed: %#v", got.Finalizers)
 	}

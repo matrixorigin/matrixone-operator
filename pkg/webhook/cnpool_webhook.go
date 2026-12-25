@@ -47,7 +47,7 @@ func (c *cnPoolDefaulter) Default(_ context.Context, obj runtime.Object) error {
 	if !ok {
 		return unexpectedKindError("CNPool", obj)
 	}
-	(&cnSetDefaulter{}).DefaultSpec(&p.Spec.Template)
+	defaultUDFWorkerPolicy(p.Spec.Template.UDFWorker)
 	return nil
 }
 
