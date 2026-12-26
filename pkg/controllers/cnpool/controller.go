@@ -121,6 +121,10 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 	if current != nil {
 		err := iterateCNSetLivePods(ctx, current, func(p *corev1.Pod) error {
 			present[p.Labels["apps.kruise.io/cloneset-instance-id"]] = true
+			if p.Annotations[common.MigrationSlot] != "" && p.Annotations["matrixone.cloud/migration-phase"] == "creating" && slotRequest(p, claims) == "" {
+				// A clock skew or a lagging claim informer may hide a valid request.
+				inspectLater = true
+			}
 			if request := slotRequest(p, claims); request != "" {
 				requests = append(requests, request)
 			}
@@ -156,6 +160,19 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		}
 	}
 
+	// Once published, a slot is a promise to the migrator. Changing
+	// demand or unrelated Pod transitions cannot revoke that promise.
+	if current != nil {
+		grant := current.Annotations[common.MigrationSlot]
+		_, target, _ := strings.Cut(grant, "/")
+		hold, err := holdSlot(ctx, current, slices.Contains(requests, grant), present[target])
+		if err != nil {
+			return err
+		}
+		if hold {
+			return recon.ErrReSync("recheck pool startup or migration slot", 5*time.Second)
+		}
+	}
 	// Bound warm capacity by remaining quota. Never shrink a live claim to
 	// make room for a spare. Starting Pods must not displace healthy idle Pods.
 	available := max(maxPods-totalPods, 0)
@@ -221,7 +238,7 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		if desiredReplicas > specReplicas {
 			desired.Spec.Replicas = max(desired.Spec.Replicas, activeReplicas)
 		}
-		if len(desired.Spec.PodsToDelete) == 0 && activeReplicas > 0 && desired.Spec.Replicas == activeReplicas && starting == 0 {
+		if len(desired.Spec.PodsToDelete) == 0 && activeReplicas > 0 && desired.Spec.Replicas == activeReplicas {
 			grant := nextSlot(previous, requests, present)
 			if grant != "" {
 				if desired.Annotations == nil {
@@ -258,7 +275,7 @@ func slotRequest(p *corev1.Pod, claims map[string]bool) string {
 		return ""
 	}
 	start, err := time.Parse(time.RFC3339, p.Annotations["matrixone.cloud/migration-phase-updated-at"])
-	if err != nil || time.Since(start) < 0 || time.Since(start) >= 10*time.Minute {
+	if err != nil || time.Since(start) < -30*time.Second || time.Since(start) >= 10*time.Minute {
 		return ""
 	}
 	return key
@@ -281,24 +298,70 @@ func nextSlot(previous string, requests []string, present map[string]bool) strin
 	return chosen
 }
 
+// The Pod and CloneSet informers may observe creation in either order.
+// Never re-enable ordinary CloneSet scale-out while its view is still short.
+func holdSlot(cli recon.KubeClient, set *v1alpha1.CNSet, requested, arrived bool) (bool, error) {
+	grant := set.Annotations[common.MigrationSlot]
+	if grant == "" {
+		return false, nil
+	}
+	if !arrived {
+		return requested, nil
+	}
+	cs := &kruise.CloneSet{}
+	if err := cli.Get(types.NamespacedName{Namespace: set.Namespace, Name: set.Name + "-cn"}, cs); err != nil {
+		return true, err
+	}
+	if cs.UID == "" || cs.DeletionTimestamp != nil || !metav1.IsControlledBy(cs, set) {
+		return true, errors.New("unverified reservation owner")
+	}
+	return cs.Status.ObservedGeneration != cs.Generation || cs.Spec.Replicas == nil || *cs.Spec.Replicas != set.Spec.Replicas || cs.Status.Replicas < set.Spec.Replicas, nil
+}
+
 func pendingFailure(p *corev1.Pod) bool {
-	if p.Status.Phase != corev1.PodPending || p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseUnknown {
+	if p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseUnknown || (p.Status.Phase != corev1.PodPending && p.Status.Phase != corev1.PodRunning) {
 		return false
 	}
-	for _, s := range p.Status.ContainerStatuses {
-		if w := s.State.Waiting; w != nil && (w.Reason == "ImagePullBackOff" || w.Reason == "ErrImagePull") {
-			return true
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady && (c.Status == corev1.ConditionTrue) {
+			return false
 		}
 	}
-	for _, c := range p.Status.Conditions {
-		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == "Unschedulable" {
-			return true
+	for _, statuses := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, s := range statuses {
+			if w := s.State.Waiting; w != nil {
+				switch w.Reason {
+				case "CrashLoopBackOff", "CreateContainerConfigError", "CreateContainerError":
+					return true
+				case "ImagePullBackOff", "ErrImagePull":
+					if p.Status.Phase == corev1.PodPending {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if p.Status.Phase == corev1.PodPending {
+		for _, s := range p.Status.InitContainerStatuses {
+			if x := s.State.Terminated; x != nil && x.ExitCode != 0 {
+				return true
+			}
+		}
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == "Unschedulable" {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func stalledStartup(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady && !c.LastTransitionTime.IsZero() && time.Since(c.LastTransitionTime.Time) < 30*time.Minute {
+			return false
+		}
+	}
 	return !p.CreationTimestamp.IsZero() && time.Since(p.CreationTimestamp.Time) >= 30*time.Minute && pendingFailure(p)
 }
 
@@ -352,8 +415,12 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 	if err != nil {
 		return replicas, false, errors.Wrap(err, 0)
 	}
-	if requested && !arrived {
-		return max(cnSet.Spec.Replicas, replicas+1), true, nil
+	hold, err := holdSlot(ctx, cnSet, requested, arrived)
+	if err != nil {
+		return replicas, false, err
+	}
+	if hold {
+		return cnSet.Spec.Replicas, true, nil
 	}
 	// clean unused CNSet
 	if err := recon.CreateOwnedOrUpdate(ctx, cnSet, func() error {
@@ -437,14 +504,14 @@ func poolDemand(cli recon.KubeClient, pool *v1alpha1.CNPool) (map[string]bool, i
 			used[c.Spec.SourcePod.PodName] = true
 		}
 		selected := false
-		if c.Spec.PoolName == "" && c.Spec.Selector != nil && c.Status.Phase == v1alpha1.CNClaimPhasePending {
+		if c.Spec.PoolName == "" && c.Spec.Selector != nil && (c.Status.Phase == v1alpha1.CNClaimPhasePending || c.Status.Phase == "") {
 			selector, err := metav1.LabelSelectorAsSelector(c.Spec.Selector)
 			if err != nil {
 				return nil, 0, err
 			}
-			selected = selector.Matches(labels.Set(pool.Labels))
+			selected = selector.Matches(labels.Set(pool.Spec.PodLabels))
 		}
-		if (selected || c.Labels[v1alpha1.PoolNameLabel] == pool.Name || c.Spec.PoolName == pool.Name) && c.Status.Phase == v1alpha1.CNClaimPhasePending {
+		if (selected || c.Labels[v1alpha1.PoolNameLabel] == pool.Name || c.Spec.PoolName == pool.Name) && (c.Status.Phase == v1alpha1.CNClaimPhasePending || c.Status.Phase == "") {
 			pending++
 		}
 	}

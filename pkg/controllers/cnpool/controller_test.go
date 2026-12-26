@@ -373,6 +373,10 @@ func TestMigrationSlot(t *testing.T) {
 	if nextSlot(request, []string{request}, map[string]bool{"id": true}) != "" {
 		t.Fatal("held after target arrived")
 	}
+	p.Annotations["matrixone.cloud/migration-phase-updated-at"] = time.Now().Add(2 * time.Second).Format(time.RFC3339)
+	if slotRequest(p, claims) != request {
+		t.Fatal("small clock skew lost request")
+	}
 	p.Annotations["matrixone.cloud/migration-phase-updated-at"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
 	if slotRequest(p, claims) != "" {
 		t.Fatal("expired request accepted")
@@ -382,7 +386,7 @@ func TestMigrationCapacityHandoff(t *testing.T) {
 	g := NewGomegaWithT(t)
 	pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
 	pool.Kind = "CNPool"
-	pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(1))
+	pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(3))
 	set, err := buildCNSet(pool)
 	g.Expect(err).NotTo(HaveOccurred())
 	set.UID = types.UID(set.Name + "-id")
@@ -417,6 +421,23 @@ func TestMigrationCapacityHandoff(t *testing.T) {
 		g.Expect(current.Spec.PodsToDelete).To(BeEmpty())
 	}
 	syncPool("source/new")
+	pending := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "second", Namespace: "test"}}
+	pending.Spec.PoolName = pool.Name
+	pending.Status.Phase = v1alpha1.CNClaimPhasePending
+	g.Expect(cli.Create(context.Background(), pending)).To(Succeed())
+	syncPool("source/new")
+	g.Expect(cli.Delete(context.Background(), pending)).To(Succeed())
+	peer := source.DeepCopy()
+	peer.Name = "peer"
+	peer.UID = "peer"
+	peer.ResourceVersion = ""
+	peer.Annotations = nil
+	delete(peer.Labels, v1alpha1.PodClaimedByLabel)
+	peer.Labels[instance] = "peer"
+	peer.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseTerminating
+	g.Expect(cli.Create(context.Background(), peer)).To(Succeed())
+	syncPool("source/new")
+	g.Expect(cli.Delete(context.Background(), peer)).To(Succeed())
 	syncPool("source/new")
 	// Changing the pool template while a grant is outstanding must not
 	// revoke the slot before the migration target is created.
@@ -432,6 +453,13 @@ func TestMigrationCapacityHandoff(t *testing.T) {
 	target.Annotations = nil
 	target.ResourceVersion = ""
 	g.Expect(cli.Create(context.Background(), target)).To(Succeed())
+	syncPool("source/new")
+	cs := testClone(set.Name)
+	g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(cs), cs)).To(Succeed())
+	cs.Spec.Replicas = utils.PtrTo(int32(2))
+	cs.Status.Replicas = 2
+	cs.Status.ObservedGeneration = cs.Generation
+	g.Expect(cli.Update(context.Background(), cs)).To(Succeed())
 	syncPool("")
 	syncPool("")
 }
@@ -475,5 +503,36 @@ func TestSlowAndStalledStartup(t *testing.T) {
 	p.Status.Phase = corev1.PodRunning
 	if stalledStartup(p) {
 		t.Fatal("running pod reclaimed")
+	}
+}
+
+func TestStalledContainerFailures(t *testing.T) {
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Hour)), Labels: map[string]string{v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseUnknown}}}
+	p.Status.Phase = corev1.PodRunning
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
+	if !stalledStartup(p) {
+		t.Fatal("crashloop ignored")
+	}
+	p.Status.Phase = corev1.PodPending
+	p.Status.InitContainerStatuses = p.Status.ContainerStatuses
+	p.Status.ContainerStatuses = nil
+	if !stalledStartup(p) {
+		t.Fatal("init failure ignored")
+	}
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.Now()}}
+	if stalledStartup(p) {
+		t.Fatal("recent transition")
+	}
+}
+func TestPendingClaimSelectsPodLabels(t *testing.T) {
+	pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test"}}
+	pool.Spec.PodLabels = map[string]string{"profile": "selected"}
+	cl := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "cl", Namespace: "test"}}
+	cl.Status.Phase = v1alpha1.CNClaimPhasePending
+	cl.Spec.Selector = &metav1.LabelSelector{MatchLabels: pool.Spec.PodLabels}
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(cl).Build()
+	_, n, err := poolDemand(fake.NewContext(pool, cli, nil), pool)
+	if err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
 }
