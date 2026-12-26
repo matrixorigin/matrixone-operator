@@ -149,8 +149,9 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 					"in use pods", inUse)
 				return nil
 			}
-			// activeReplicas may be greater than desiredReplicas, we should scale-in more
-			scaleInCount := max(activeReplicas-desiredReplicas, specReplicas-desiredReplicas)
+			// A prior pass may have marked pods before its CNSet write failed.
+			// Only live, unmarked surplus can be selected for a new deletion.
+			scaleInCount := max(activeReplicas-desiredReplicas, 0)
 			sortPodByDeletionOrder(idlePods)
 			if int32(len(idlePods)) > scaleInCount {
 				// pick first N to scale-in
@@ -169,7 +170,10 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 				deleted = append(deleted, pod)
 			}
 			ctx.Log.Info("scale-in CN Pool complete", "deleted", len(deleted))
-			desired.Spec.Replicas = max(specReplicas-int32(len(deleted)), desiredReplicas)
+			// Existing marks may already be reflected in specReplicas. Keep
+			// unobserved capacity and pods whose phase update failed.
+			remaining := max(specReplicas-int32(len(terminatingPods)), activeReplicas) - int32(len(deleted))
+			desired.Spec.Replicas = max(min(specReplicas, remaining), desiredReplicas)
 			desired.Spec.PodsToDelete = append(desired.Spec.PodsToDelete, podNames(deleted)...)
 		} else {
 			// scale-out, if we have terminating pods left, replace them

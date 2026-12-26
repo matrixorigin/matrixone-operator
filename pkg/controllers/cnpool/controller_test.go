@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ package cnpool
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"testing"
 	"time"
@@ -222,4 +223,57 @@ func newScheme() *runtime.Scheme {
 	utilruntime.Must(kruisev1alpha1.AddToScheme(scheme))
 
 	return scheme
+}
+
+func TestScaleInAlreadyTerminating(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                                       string
+		spec, idle, terminating, bound, pending, target, wantReplicas, wantDeletes int32
+	}{
+		{"partial reconcile", 10, 5, 5, 0, 0, 2, 2, 8},
+		{"already accounted", 5, 5, 5, 0, 0, 2, 2, 8},
+		{"old spec after all marks", 10, 2, 8, 0, 0, 2, 2, 8},
+		{"keep bound", 10, 5, 3, 2, 0, 2, 4, 6},
+		{"pending pauses scale in", 10, 5, 5, 0, 1, 2, 10, 5},
+		{"scale out", 2, 1, 1, 0, 0, 3, 3, 1},
+		{"zero idle target", 5, 3, 2, 0, 0, 0, 0, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
+			pool.Kind = "CNPool"
+			pool.Spec.Strategy.ScaleStrategy.MaxIdle = tc.target
+			set, err := buildCNSet(pool)
+			g.Expect(err).NotTo(HaveOccurred())
+			set.Spec.Replicas = tc.spec
+			set.Status.LabelSelector = "set=current"
+			objs := []client.Object{pool, set}
+			for phase, n := range map[string]int32{v1alpha1.CNPodPhaseUnknown: tc.idle, v1alpha1.CNPodPhaseTerminating: tc.terminating, v1alpha1.CNPodPhaseBound: tc.bound} {
+				for i := int32(0); i < n; i++ {
+					pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", len(objs)), Namespace: "test", Labels: map[string]string{"set": "current", v1alpha1.CNPodPhaseLabel: phase}}}
+					objs = append(objs, pod)
+				}
+			}
+			if tc.pending > 0 {
+				claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "test", Labels: map[string]string{v1alpha1.PoolNameLabel: pool.Name}}}
+				claim.Status.Phase = v1alpha1.CNClaimPhasePending
+				objs = append(objs, claim)
+			}
+			cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(objs...).Build()
+			ctx := fake.NewContext(pool, cli, nil)
+			actor := &Actor{Logger: logr.Discard()}
+			var previous []string
+			for round := 0; round < 3; round++ {
+				g.Expect(actor.Sync(ctx)).To(Succeed())
+				current := &v1alpha1.CNSet{}
+				g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(set), current)).To(Succeed())
+				g.Expect(current.Spec.Replicas).To(Equal(tc.wantReplicas))
+				g.Expect(current.Spec.PodsToDelete).To(HaveLen(int(tc.wantDeletes)))
+				if round > 0 {
+					g.Expect(current.Spec.PodsToDelete).To(ConsistOf(previous))
+				}
+				previous = current.Spec.PodsToDelete
+			}
+		})
+	}
 }
