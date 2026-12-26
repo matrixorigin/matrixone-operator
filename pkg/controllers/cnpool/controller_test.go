@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -107,6 +108,12 @@ func Test_sortPodByDeletionOrder(t *testing.T) {
 	}
 }
 
+func testOwner(name, kind string) []metav1.OwnerReference {
+	return []metav1.OwnerReference{{Kind: kind, Name: name, UID: types.UID(name + "-id"), Controller: utils.PtrTo(true)}}
+}
+func testClone(name string) *kruisev1alpha1.CloneSet {
+	return &kruisev1alpha1.CloneSet{ObjectMeta: metav1.ObjectMeta{Name: name + "-cn", Namespace: "test", UID: types.UID(name + "-cn-id"), OwnerReferences: testOwner(name, "CNSet")}}
+}
 func Test_syncLegacySet(t *testing.T) {
 	s := newScheme()
 	tests := []struct {
@@ -119,30 +126,30 @@ func Test_syncLegacySet(t *testing.T) {
 			name: "comprehensive",
 			cnSet: &v1alpha1.CNSet{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test",
+					Name: "test", UID: "test-id", OwnerReferences: testOwner("pool", "CNPool"),
 					Namespace: "test",
 				},
 				Status: v1alpha1.CNSetStatus{
 					LabelSelector: "foo=bar",
 				},
 			},
-			client: fake.KubeClientBuilder().WithScheme(s).WithObjects(
+			client: fake.KubeClientBuilder().WithScheme(s).WithObjects(testClone("test"),
 				&corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      "unused",
+						Name: "unused", OwnerReferences: testOwner("test-cn", "CloneSet"),
 						Namespace: "test",
 						Labels: map[string]string{
-							"foo":                    "bar",
+							v1alpha1.PoolNameLabel: "pool", "foo": "bar",
 							v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseIdle,
 						},
 					},
 				},
 				&corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
-						Name:      "used",
+						Name: "used", OwnerReferences: testOwner("test-cn", "CloneSet"),
 						Namespace: "test",
 						Labels: map[string]string{
-							"foo":                      "bar",
+							v1alpha1.PoolNameLabel: "pool", "foo": "bar",
 							v1alpha1.CNPodPhaseLabel:   v1alpha1.CNPodPhaseBound,
 							v1alpha1.PodClaimedByLabel: "test-claim",
 						},
@@ -153,7 +160,7 @@ func Test_syncLegacySet(t *testing.T) {
 						Name:      "deleted",
 						Namespace: "test",
 						Labels: map[string]string{
-							"foo":                    "bar",
+							v1alpha1.PoolNameLabel: "pool", "foo": "bar",
 							v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseIdle,
 						},
 						DeletionTimestamp: utils.PtrTo(metav1.Now()),
@@ -165,7 +172,7 @@ func Test_syncLegacySet(t *testing.T) {
 						Namespace: "test",
 						Name:      "test-claim",
 					},
-					Status: v1alpha1.CNClaimStatus{
+					Spec: v1alpha1.CNClaimSpec{ClaimPodRef: v1alpha1.ClaimPodRef{PodName: "used"}}, Status: v1alpha1.CNClaimStatus{
 						Phase: v1alpha1.CNClaimPhaseBound,
 					},
 				},
@@ -209,7 +216,8 @@ func Test_syncLegacySet(t *testing.T) {
 			r := &Actor{
 				Logger: logr.Discard(),
 			}
-			res, err := r.syncLegacySet(ctx, tt.cnSet)
+			g.Expect(tt.client.Create(context.Background(), tt.cnSet)).To(Succeed())
+			res, err := r.syncLegacySet(ctx, tt.cnSet, nil)
 			tt.expect(g, tt.client, res, err)
 		})
 	}
@@ -247,10 +255,14 @@ func TestScaleInAlreadyTerminating(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			set.Spec.Replicas = tc.spec
 			set.Status.LabelSelector = "set=current"
-			objs := []client.Object{pool, set}
-			for phase, n := range map[string]int32{v1alpha1.CNPodPhaseUnknown: tc.idle, v1alpha1.CNPodPhaseTerminating: tc.terminating, v1alpha1.CNPodPhaseBound: tc.bound} {
+			set.UID = types.UID(set.Name + "-id")
+			set.OwnerReferences = testOwner(pool.Name, "CNPool")
+			objs := []client.Object{pool, set, testClone(set.Name)}
+			for phase, n := range map[string]int32{v1alpha1.CNPodPhaseIdle: tc.idle, v1alpha1.CNPodPhaseTerminating: tc.terminating, v1alpha1.CNPodPhaseBound: tc.bound} {
 				for i := int32(0); i < n; i++ {
 					pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", len(objs)), Namespace: "test", Labels: map[string]string{"set": "current", v1alpha1.CNPodPhaseLabel: phase}}}
+					pod.Labels[v1alpha1.PoolNameLabel] = pool.Name
+					pod.OwnerReferences = testOwner(set.Name+"-cn", "CloneSet")
 					objs = append(objs, pod)
 				}
 			}
@@ -273,6 +285,55 @@ func TestScaleInAlreadyTerminating(t *testing.T) {
 					g.Expect(current.Spec.PodsToDelete).To(ConsistOf(previous))
 				}
 				previous = current.Spec.PodsToDelete
+			}
+		})
+	}
+}
+
+func TestScaleProtectsReferencedPods(t *testing.T) {
+	for _, tc := range []string{"claim", "source", "missing-phase", "unknown", "foreign", "selector", "stale-owner"} {
+		t.Run(tc, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
+			pool.Kind = "CNPool"
+			set, err := buildCNSet(pool)
+			g.Expect(err).NotTo(HaveOccurred())
+			set.UID = types.UID(set.Name + "-id")
+			set.OwnerReferences = testOwner(pool.Name, "CNPool")
+			set.Spec.Replicas = 1
+			set.Status.LabelSelector = "set in (current)"
+			p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: "test", OwnerReferences: testOwner(set.Name+"-cn", "CloneSet"), Labels: map[string]string{"set": "current", v1alpha1.PoolNameLabel: "pool", v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseTerminating}}}
+			claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "test"}}
+			claim.Status.Phase = v1alpha1.CNClaimPhaseBound
+			switch tc {
+			case "claim":
+				claim.Spec.PodName = p.Name
+			case "source":
+				claim.Spec.PodName = "target"
+				claim.Spec.SourcePod = &v1alpha1.ClaimPodRef{PodName: p.Name}
+			case "missing-phase":
+				delete(p.Labels, v1alpha1.CNPodPhaseLabel)
+			case "unknown":
+				p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseUnknown
+			case "foreign":
+				p.Labels[v1alpha1.PoolNameLabel] = "different"
+			case "selector":
+				p.Labels["set"] = "different"
+			case "stale-owner":
+				p.OwnerReferences[0].UID = "other"
+			}
+			cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, testClone(set.Name), p, claim).Build()
+			for i := 0; i < 2; i++ {
+				err = (&Actor{Logger: logr.Discard()}).Sync(fake.NewContext(pool, cli, nil))
+				if tc == "foreign" || tc == "stale-owner" || tc == "missing-phase" {
+					g.Expect(err).To(HaveOccurred())
+				} else {
+					g.Expect(err).NotTo(HaveOccurred())
+				}
+				got := &v1alpha1.CNSet{}
+				g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(set), got)).To(Succeed())
+				g.Expect(got.Spec.Replicas).To(Equal(int32(1)))
+				g.Expect(got.Spec.PodsToDelete).To(BeEmpty())
 			}
 		})
 	}

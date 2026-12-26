@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
 	"github.com/matrixorigin/matrixone-operator/pkg/controllers/common"
 	"github.com/matrixorigin/matrixone-operator/pkg/utils"
+	kruise "github.com/openkruise/kruise-api/apps/v1alpha1"
 	"golang.org/x/exp/slices"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -62,16 +63,25 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		return errors.WrapPrefix(err, "error list current sets", 0)
 	}
 
+	// A name or phase label is not proof that a Pod is unclaimed. Include
+	// migration sources and claims whose pool label has not converged yet.
+	claims, pendingClaims, err := poolDemand(ctx, p)
+	if err != nil {
+		return err
+	}
 	var totalPods int32
 	maxPods := p.Spec.Strategy.ScaleStrategy.GetMaxPods()
 	var current *v1alpha1.CNSet
 	for i := range csList.Items {
 		cs := csList.Items[i]
+		if cs.UID == "" || !metav1.IsControlledBy(&cs, p) || cs.DeletionTimestamp != nil {
+			return recon.ErrReSync("waiting for owned CNSet", time.Second*5)
+		}
 		if cs.Name == desired.Name {
 			current = &cs
 			continue
 		}
-		legacyReplicas, err := r.syncLegacySet(ctx, &cs)
+		legacyReplicas, err := r.syncLegacySet(ctx, &cs, claims)
 		if err != nil {
 			return errors.Wrap(err, 0)
 		}
@@ -90,18 +100,24 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		return errors.Wrap(err, 0)
 	}
 
-	var inUse int32
+	var inUse, starting int32
 	var idlePods []*corev1.Pod
 	var terminatingPods []*corev1.Pod
 	if current != nil {
 		err := iterateCNSetLivePods(ctx, current, func(p *corev1.Pod) error {
-			if podInUse(p) {
+			if podInUse(p) || claims[p.Name] || p.Labels[v1alpha1.PodClaimedByLabel] != "" {
 				inUse++
+			} else if p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseUnknown {
+				// New pool Pods start Unknown. They count towards warm capacity but
+				// cannot be selected for deletion until the store reports Idle.
+				starting++
+			} else if p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle {
+				idlePods = append(idlePods, p)
 			} else if p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating {
 				ctx.Log.Info("find pod still in terminating state", "pod", p.Name)
 				terminatingPods = append(terminatingPods, p)
 			} else {
-				idlePods = append(idlePods, p)
+				return recon.ErrReSync("invalid CN phase", 5*time.Second)
 			}
 			return nil
 		})
@@ -110,19 +126,8 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		}
 	}
 
-	claims, err := listNominatedClaims(ctx, p)
-	if err != nil {
-		return errors.Wrap(err, 0)
-	}
-	var pendingClaims int32
-	for _, claim := range claims {
-		if claim.Status.Phase == v1alpha1.CNClaimPhasePending {
-			pendingClaims++
-		}
-	}
-
 	desiredReplicas := inUse + pendingClaims + p.Spec.Strategy.ScaleStrategy.MaxIdle
-	activeReplicas := inUse + int32(len(idlePods))
+	activeReplicas := inUse + int32(len(idlePods)) + starting
 	totalPods += desiredReplicas
 	if totalPods > maxPods {
 		return recon.ErrReSync(fmt.Sprintf("Pool %s has reached MaxPods limit %d, total Pods: %d, requeue", p.Name, totalPods, maxPods), time.Minute)
@@ -130,6 +135,9 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 	// ensure and scale desired CNSet to provide enough CN pods
 	err = recon.CreateOwnedOrUpdate(ctx, desired, func() error {
 		// apply update, since the CNSet revision hash is not changed, this must be an inplace-update
+		if (current == nil && desired.ResourceVersion != "") || (current != nil && (current.UID != desired.UID || current.ResourceVersion != desired.ResourceVersion)) {
+			return recon.ErrReSync("CNSet changed during scale decision", 5*time.Second)
+		}
 		specReplicas := desired.Spec.Replicas
 		csSpec := p.Spec.Template.DeepCopy()
 		syncCNSetSpec(p, csSpec)
@@ -192,7 +200,11 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 }
 
 // TODO(aylei): rethink here, operator should try it best to reuse cache
-func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alpha1.CNSet) (int32, error) {
+func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alpha1.CNSet, claims map[string]bool) (int32, error) {
+	if cnSet.Status.LabelSelector == "" {
+		return cnSet.Spec.Replicas, recon.ErrReSync("waiting for legacy selector", 5*time.Second)
+	}
+	uid, rv := cnSet.UID, cnSet.ResourceVersion
 	var replicas int32
 	var toDelete []string
 	err := iterateCNSetLivePods(ctx, cnSet, func(p *corev1.Pod) error {
@@ -203,9 +215,11 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 				return err
 			}
 			replicas++
-		} else {
-			// recalim other CN
+		} else if !claims[p.Name] && p.Labels[v1alpha1.PodClaimedByLabel] == "" &&
+			(p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle || p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating) {
 			toDelete = append(toDelete, p.Name)
+		} else {
+			replicas++
 		}
 		return nil
 	})
@@ -214,6 +228,9 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 	}
 	// clean unused CNSet
 	if err := recon.CreateOwnedOrUpdate(ctx, cnSet, func() error {
+		if cnSet.UID != uid || cnSet.ResourceVersion != rv {
+			return recon.ErrReSync("legacy CNSet changed", time.Second*5)
+		}
 		cnSet.Spec.Replicas = replicas
 		cnSet.Spec.PodsToDelete = toDelete
 		if cnSet.Spec.Overlay == nil {
@@ -235,8 +252,8 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 		return 0, errors.Wrap(err, 0)
 	}
 	// legacy CNSet is scaled to zero the scaling has been done, GC it
-	if cnSet.Spec.Replicas == 0 && cnSet.Status.Replicas == 0 && len(directOrphans.Items) == 0 {
-		if err := ctx.Delete(cnSet); err != nil {
+	if len(toDelete) == 0 && cnSet.Spec.Replicas == 0 && cnSet.Status.Replicas == 0 && len(directOrphans.Items) == 0 {
+		if err := ctx.Delete(cnSet, client.Preconditions{UID: &cnSet.UID, ResourceVersion: &cnSet.ResourceVersion}); err != nil {
 			return replicas, errors.Wrap(err, 0)
 		}
 	}
@@ -263,21 +280,37 @@ func (r *Actor) reclaimLegacyCNClaim(ctx *recon.Context[*v1alpha1.CNPool], pod *
 		}
 		return errors.WrapPrefix(err, "error get claim", 0)
 	}
+	if claim.Spec.PodName != pod.Name || claim.Spec.SourcePod != nil {
+		return nil
+	}
 	return ctx.PatchStatus(claim, func() error {
 		claim.Status.Phase = v1alpha1.CNClaimPhaseOutdated
 		return nil
 	})
 }
 
-// listNominatedClaims list all claims that are nominated to this pool
-func listNominatedClaims(cli recon.KubeClient, pool *v1alpha1.CNPool) ([]v1alpha1.CNClaim, error) {
-	claimList := &v1alpha1.CNClaimList{}
-	if err := cli.List(claimList, client.InNamespace(pool.Namespace), client.MatchingLabels(map[string]string{
-		v1alpha1.PoolNameLabel: pool.Name,
-	})); err != nil {
-		return nil, errors.Wrap(err, 0)
+// poolDemand derives protection and pending demand from the same snapshot.
+// Only demand is scoped by pool label. References must survive label drift.
+func poolDemand(cli recon.KubeClient, pool *v1alpha1.CNPool) (map[string]bool, int32, error) {
+	list := &v1alpha1.CNClaimList{}
+	if err := cli.List(list, client.InNamespace(pool.Namespace)); err != nil {
+		return nil, 0, err
 	}
-	return claimList.Items, nil
+	used := make(map[string]bool)
+	var pending int32
+	for i := range list.Items {
+		c := &list.Items[i]
+		if c.Spec.PodName != "" {
+			used[c.Spec.PodName] = true
+		}
+		if c.Spec.SourcePod != nil {
+			used[c.Spec.SourcePod.PodName] = true
+		}
+		if c.Labels[v1alpha1.PoolNameLabel] == pool.Name && c.Status.Phase == v1alpha1.CNClaimPhasePending {
+			pending++
+		}
+	}
+	return used, pending, nil
 }
 
 // iterateCNSetLivePods iterates all live Pods of the given CNSet, Pods that have been deleted will be skipped
@@ -289,15 +322,35 @@ func iterateCNSetLivePods(cli recon.KubeClient, cnSet *v1alpha1.CNSet, fn func(p
 	if err != nil {
 		return errors.Wrap(err, 0)
 	}
+	selector, err := metav1.LabelSelectorAsSelector(ls)
+	if err != nil {
+		return err
+	}
+	if selector.Empty() {
+		return errors.New("empty CN selector")
+	}
 	podList := &corev1.PodList{}
-	if err := cli.List(podList, client.InNamespace(cnSet.Namespace), client.MatchingLabels(ls.MatchLabels)); err != nil {
+	if err := cli.List(podList, client.InNamespace(cnSet.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return errors.Wrap(err, 0)
 	}
+	var clone *kruise.CloneSet
 	for i := range podList.Items {
 		p := &podList.Items[i]
-		if p.DeletionTimestamp != nil {
-			// Pod deleted, skip
+		if p.DeletionTimestamp != nil || p.Labels[v1alpha1.DirectPodLabel] != "" {
 			continue
+		}
+		if clone == nil {
+			clone = &kruise.CloneSet{}
+			if err := cli.Get(types.NamespacedName{Namespace: cnSet.Namespace, Name: cnSet.Name + "-cn"}, clone); err != nil {
+				return err
+			}
+			if clone.UID == "" || clone.DeletionTimestamp != nil || !metav1.IsControlledBy(clone, cnSet) {
+				return errors.New("unverified CloneSet owner")
+			}
+		}
+		pool := metav1.GetControllerOf(cnSet)
+		if pool == nil || p.Labels[v1alpha1.PoolNameLabel] != pool.Name || !metav1.IsControlledBy(p, clone) {
+			return errors.New("inconsistent pool Pod owner")
 		}
 		if err := fn(p); err != nil {
 			return err
