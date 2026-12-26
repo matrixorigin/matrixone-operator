@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -33,6 +33,9 @@ import (
 const (
 	CNStateAnno = "matrixorigin.io/cn-state"
 
+	// MigrationSlot is a short-lived grant for exactly one external Pod
+	// creation. The value binds the source UID to the target instance ID.
+	MigrationSlot       = "matrixone.cloud/migration-slot"
 	CNDrainingFinalizer = "matrixorigin.io/cn-draining"
 
 	CNStoreReadiness corev1.PodConditionType = "matrixorigin.io/cn-store"

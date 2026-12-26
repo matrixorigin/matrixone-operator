@@ -121,6 +121,10 @@ var _ = SynchronizedBeforeSuite(func() []byte {
 	minioForwardHandler, err = e2eminio.PortForward(kubeCli, restConfig)
 	Expect(err).Should(BeNil())
 	Expect(minioForwardHandler.Ready(portForwardTimeout)).To(Succeed(), "port-forward should complete within timeout")
+	By("ensure the test bucket exists before starting a LogSet")
+	Eventually(func() error {
+		return e2eminio.EnsureBucket("minio-bucket")
+	}, time.Minute, time.Second).Should(Succeed())
 	return buf
 
 }, func(fromNode1 []byte) {

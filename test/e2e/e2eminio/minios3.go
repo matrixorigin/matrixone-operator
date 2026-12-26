@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -91,6 +91,16 @@ func IsObjectExist(path string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// EnsureBucket initializes shared test storage even when no earlier spec
+// uploaded a test object. MatrixOne checks the bucket at startup.
+func EnsureBucket(bucket string) error {
+	c, err := newMinioClient(MinioEndpoint, minioID, minioKey)
+	if err != nil {
+		return err
+	}
+	return createBucketIfNotExist(c, bucket)
 }
 
 func PutObject(path string) (string, error) {

@@ -217,7 +217,7 @@ func Test_syncLegacySet(t *testing.T) {
 				Logger: logr.Discard(),
 			}
 			g.Expect(tt.client.Create(context.Background(), tt.cnSet)).To(Succeed())
-			res, err := r.syncLegacySet(ctx, tt.cnSet, nil)
+			res, _, err := r.syncLegacySet(ctx, tt.cnSet, nil)
 			tt.expect(g, tt.client, res, err)
 		})
 	}
@@ -241,6 +241,8 @@ func TestScaleInAlreadyTerminating(t *testing.T) {
 		{"starting not spare", 4, 2, 2, 0, 0, 2, 4, 0},
 		{"deleting legacy", 1, 0, 0, 1, 1, 1, 3, 0},
 		{"saturated", 1, 0, 0, 1, 0, 1, 1, 0},
+		{"over cap", 3, 1, 0, 2, 0, 2, 2, 1},
+		{"migrating", 2, 1, 0, 2, 1, 0, 3, 0},
 		{"partial reconcile", 10, 5, 5, 0, 0, 2, 2, 8},
 		{"already accounted", 5, 5, 5, 0, 0, 2, 2, 8},
 		{"old spec after all marks", 10, 2, 8, 0, 0, 2, 2, 8},
@@ -254,6 +256,9 @@ func TestScaleInAlreadyTerminating(t *testing.T) {
 			pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
 			pool.Kind = "CNPool"
 			pool.Spec.Strategy.ScaleStrategy.MaxIdle = tc.target
+			if tc.name == "over cap" || tc.name == "migrating" {
+				pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(2))
+			}
 			if tc.name == "saturated" {
 				pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(1))
 			}
@@ -354,5 +359,121 @@ func TestScaleProtectsReferencedPods(t *testing.T) {
 				g.Expect(got.Spec.PodsToDelete).To(BeEmpty())
 			}
 		})
+	}
+}
+
+func TestMigrationSlot(t *testing.T) {
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "source", Name: "old", Labels: map[string]string{v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseBound, v1alpha1.PodClaimedByLabel: "claim"}, Annotations: map[string]string{
+		"matrixone.cloud/migration-slot": "source/id", "matrixone.cloud/next-instance-id": "id", "matrixone.cloud/migration-phase": "creating", "matrixone.cloud/migration-phase-updated-at": time.Now().Add(-time.Minute).Format(time.RFC3339)}}}
+	claims := map[string]bool{"old": true}
+	request := slotRequest(p, claims)
+	if request != "source/id" || nextSlot(request, []string{"other/new", request}, nil) != request {
+		t.Fatal("existing slot lost")
+	}
+	if nextSlot(request, []string{request}, map[string]bool{"id": true}) != "" {
+		t.Fatal("held after target arrived")
+	}
+	p.Annotations["matrixone.cloud/migration-phase-updated-at"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+	if slotRequest(p, claims) != "" {
+		t.Fatal("expired request accepted")
+	}
+}
+func TestMigrationCapacityHandoff(t *testing.T) {
+	g := NewGomegaWithT(t)
+	pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
+	pool.Kind = "CNPool"
+	pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(1))
+	set, err := buildCNSet(pool)
+	g.Expect(err).NotTo(HaveOccurred())
+	set.UID = types.UID(set.Name + "-id")
+	set.OwnerReferences = testOwner(pool.Name, "CNPool")
+	set.Spec.Replicas = 1
+	set.Status.LabelSelector = "set=current"
+	const slot = "matrixone.cloud/migration-slot"
+	const instance = "apps.kruise.io/cloneset-instance-id"
+	source := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "src", UID: "source", Namespace: "test", OwnerReferences: testOwner(set.Name+"-cn", "CloneSet"),
+		Labels: map[string]string{"set": "current", instance: "old", v1alpha1.PoolNameLabel: "pool",
+			v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseBound, v1alpha1.PodClaimedByLabel: "claim"},
+		Annotations: map[string]string{slot: "source/new", "matrixone.cloud/next-instance-id": "new",
+			"matrixone.cloud/migration-phase": "creating", "matrixone.cloud/migration-phase-updated-at": time.Now().Add(-time.Minute).Format(time.RFC3339)},
+	}}
+	claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "test"}}
+	claim.Status.Phase = v1alpha1.CNClaimPhaseBound
+	claim.Spec.PodName, claim.Spec.PoolName = source.Name, pool.Name
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, testClone(set.Name), source, claim).Build()
+	syncPool := func(grant string) {
+		t.Helper()
+		err := (&Actor{Logger: logr.Discard()}).Sync(fake.NewContext(pool, cli, nil))
+		if grant == "" {
+			g.Expect(err).NotTo(HaveOccurred())
+		} else {
+			g.Expect(err).To(MatchError(ContainSubstring("recheck pool startup or migration slot")))
+		}
+		current := &v1alpha1.CNSet{}
+		g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(set), current)).To(Succeed())
+		g.Expect(current.Annotations[slot]).To(Equal(grant))
+		g.Expect(current.Spec.Replicas).To(Equal(int32(2)))
+		g.Expect(current.Spec.PodsToDelete).To(BeEmpty())
+	}
+	syncPool("source/new")
+	syncPool("source/new")
+	// Changing the pool template while a grant is outstanding must not
+	// revoke the slot before the migration target is created.
+	legacy := &v1alpha1.CNSet{}
+	g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(set), legacy)).To(Succeed())
+	actor := &Actor{Logger: logr.Discard()}
+	n, again, err := actor.syncLegacySet(fake.NewContext(pool, cli, nil), legacy, map[string]bool{"src": true})
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(again).To(BeTrue())
+	g.Expect(n).To(Equal(int32(2)))
+	target := source.DeepCopy()
+	target.Name, target.UID, target.Labels[instance] = "dest", "target", "new"
+	target.Annotations = nil
+	target.ResourceVersion = ""
+	g.Expect(cli.Create(context.Background(), target)).To(Succeed())
+	syncPool("")
+	syncPool("")
+}
+
+func TestRecheckLegacyStartup(t *testing.T) {
+	g := NewGomegaWithT(t)
+	pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
+	pool.Kind = "CNPool"
+	set, err := buildCNSet(pool)
+	g.Expect(err).NotTo(HaveOccurred())
+	set.Name, set.UID = "legacy", "legacy-id"
+	set.OwnerReferences = testOwner(pool.Name, "CNPool")
+	set.Spec.Replicas = 1
+	set.Status.LabelSelector = "set=legacy"
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "boot", Namespace: "test", OwnerReferences: testOwner(set.Name+"-cn", "CloneSet"),
+		CreationTimestamp: metav1.Now(), Labels: map[string]string{"set": "legacy", v1alpha1.PoolNameLabel: "pool", v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseUnknown},
+	}}
+	pod.Status.Phase = corev1.PodPending
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable"}}
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, testClone(set.Name), pod).Build()
+	err = (&Actor{Logger: logr.Discard()}).Sync(fake.NewContext(pool, cli, nil))
+	g.Expect(err).To(MatchError(ContainSubstring("recheck pool startup or migration slot")))
+	current := &v1alpha1.CNSet{}
+	g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(set), current)).To(Succeed())
+	g.Expect(current.Spec.Replicas).To(Equal(int32(1)))
+	g.Expect(current.Spec.PodsToDelete).To(BeEmpty())
+}
+
+func TestSlowAndStalledStartup(t *testing.T) {
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.Now(), Labels: map[string]string{v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseUnknown}}}
+	p.Status.Phase = corev1.PodPending
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}
+	if stalledStartup(p) {
+		t.Fatal("fresh pod reclaimed")
+	}
+	p.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+	if !stalledStartup(p) {
+		t.Fatal("stalled pull never reclaimed")
+	}
+	p.Status.Phase = corev1.PodRunning
+	if stalledStartup(p) {
+		t.Fatal("running pod reclaimed")
 	}
 }

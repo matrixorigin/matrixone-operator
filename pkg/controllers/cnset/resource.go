@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,6 +32,7 @@ import (
 	"github.com/openkruise/kruise-api/apps/pub"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // for MO < v1.0.0, service-address (and port) must be configured for each rpc service;
@@ -131,6 +132,19 @@ func syncPersistentVolumeClaim(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet) 
 func scaleSet(cn *v1alpha1.CNSet, cs *kruisev1alpha1.CloneSet) {
 	cs.Spec.Replicas = &cn.Spec.Replicas
 	cs.Spec.ScaleStrategy.PodsToDelete = cn.Spec.PodsToDelete
+	// Publish the grant, replica count and scale-out limit in ONE patch.
+	// Otherwise Kruise can fill the migration slot with an ordinary idle Pod.
+	if grant := cn.Annotations[common.MigrationSlot]; grant != "" && cn.Spec.PodManagementPolicy != nil && *cn.Spec.PodManagementPolicy == v1alpha1.PodManagementPolicyPooling {
+		if cs.Annotations == nil {
+			cs.Annotations = map[string]string{}
+		}
+		cs.Annotations[common.MigrationSlot] = grant
+		zero := intstr.FromInt(0)
+		cs.Spec.ScaleStrategy.MaxUnavailable = &zero
+	} else {
+		delete(cs.Annotations, common.MigrationSlot)
+		cs.Spec.ScaleStrategy.MaxUnavailable = nil
+	}
 }
 
 func syncService(cn *v1alpha1.CNSet, svc *corev1.Service) {

@@ -17,6 +17,8 @@ package cnpool
 import (
 	"context"
 	"fmt"
+	"k8s.io/apimachinery/pkg/labels"
+	"strings"
 	"time"
 
 	"github.com/go-errors/errors"
@@ -70,6 +72,7 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		return err
 	}
 	var totalPods int32
+	var inspectLater bool
 	maxPods := p.Spec.Strategy.ScaleStrategy.GetMaxPods()
 	var current *v1alpha1.CNSet
 	for i := range csList.Items {
@@ -89,13 +92,15 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 			current = &cs
 			continue
 		}
-		legacyReplicas, err := r.syncLegacySet(ctx, &cs, claims)
+		legacyReplicas, recheck, err := r.syncLegacySet(ctx, &cs, claims)
+		inspectLater = inspectLater || recheck
 		if err != nil {
 			return errors.Wrap(err, 0)
 		}
 		totalPods += legacyReplicas
 	}
 	if err := iterateDirectLivePods(ctx, p, func(p *corev1.Pod) error {
+		totalPods++
 		// outdated direct pod, mark it
 		if p.Labels[common.InstanceLabelKey] != desired.Name {
 			ctx.Log.Info("direct pod outdated, reclaim", "pod", client.ObjectKeyFromObject(p))
@@ -109,15 +114,28 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 	}
 
 	var inUse, starting int32
+	var requests []string
+	present := map[string]bool{}
 	var idlePods []*corev1.Pod
 	var terminatingPods []*corev1.Pod
 	if current != nil {
 		err := iterateCNSetLivePods(ctx, current, func(p *corev1.Pod) error {
+			present[p.Labels["apps.kruise.io/cloneset-instance-id"]] = true
+			if request := slotRequest(p, claims); request != "" {
+				requests = append(requests, request)
+			}
 			if podInUse(p) || claims[p.Name] || p.Labels[v1alpha1.PodClaimedByLabel] != "" {
 				inUse++
-			} else if p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+			} else if p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || stalledStartup(p) {
+				if p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseTerminating {
+					p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseTerminating
+					if err := ctx.Update(p); err != nil {
+						return err
+					}
+				}
 				terminatingPods = append(terminatingPods, p)
 			} else if p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseUnknown {
+				inspectLater = inspectLater || pendingFailure(p)
 				// New pool Pods start Unknown. They count towards warm capacity but
 				// cannot be selected for deletion until the store reports Idle.
 				starting++
@@ -150,6 +168,11 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 			return recon.ErrReSync("CNSet changed during scale decision", 5*time.Second)
 		}
 		specReplicas := desired.Spec.Replicas
+		previous := desired.Annotations[common.MigrationSlot]
+		if previous != "" {
+			specReplicas = max(specReplicas-1, 0)
+		}
+		delete(desired.Annotations, common.MigrationSlot)
 		csSpec := p.Spec.Template.DeepCopy()
 		syncCNSetSpec(p, csSpec)
 		desired.Spec = *csSpec
@@ -160,7 +183,9 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		if desiredReplicas <= specReplicas {
 			// Reconcile previously marked Pods even with pending demand, but
 			// do not mark another idle Pod while a claim is outstanding.
-			scaleInCount := max(int32(len(idlePods))-p.Spec.Strategy.ScaleStrategy.MaxIdle, 0)
+			idleCount := int32(len(idlePods))
+			warm := min(p.Spec.Strategy.ScaleStrategy.MaxIdle, max(available-inUse, 0))
+			scaleInCount := max(idleCount-warm, 0)
 			if pendingClaims > 0 {
 				scaleInCount = 0
 			}
@@ -185,11 +210,27 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 			// Existing marks may already be reflected in specReplicas. Keep
 			// unobserved capacity and pods whose phase update failed.
 			remaining := max(specReplicas-int32(len(terminatingPods)), activeReplicas) - int32(len(deleted))
-			desired.Spec.Replicas = max(min(specReplicas, remaining), desiredReplicas)
+			desired.Spec.Replicas = max(remaining, desiredReplicas)
 			desired.Spec.PodsToDelete = append(desired.Spec.PodsToDelete, podNames(deleted)...)
 		} else {
 			// scale-out, if we have terminating pods left, replace them
 			desired.Spec.Replicas = desiredReplicas
+		}
+		// A new target may have arrived before the source transitions to
+		// draining. Never leave an active replica to implicit scale-in.
+		if desiredReplicas > specReplicas {
+			desired.Spec.Replicas = max(desired.Spec.Replicas, activeReplicas)
+		}
+		if len(desired.Spec.PodsToDelete) == 0 && activeReplicas > 0 && desired.Spec.Replicas == activeReplicas && starting == 0 {
+			grant := nextSlot(previous, requests, present)
+			if grant != "" {
+				if desired.Annotations == nil {
+					desired.Annotations = map[string]string{}
+				}
+				desired.Annotations[common.MigrationSlot] = grant
+				desired.Spec.Replicas++
+				inspectLater = true
+			}
 		}
 		// remove outdated label if any
 		if desired.Spec.Overlay.PodLabels != nil {
@@ -200,19 +241,93 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 	if err != nil {
 		return errors.Wrap(err, 0)
 	}
+	if inspectLater {
+		return recon.ErrReSync("recheck pool startup or migration slot", 30*time.Second)
+	}
 	return nil
 }
 
+// A missing target must not stall normal scale-out indefinitely.
+func slotRequest(p *corev1.Pod, claims map[string]bool) string {
+	if !claims[p.Name] || p.UID == "" || p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseBound || p.Labels[v1alpha1.PodClaimedByLabel] == "" {
+		return ""
+	}
+	id := p.Annotations["matrixone.cloud/next-instance-id"]
+	key := string(p.UID) + "/" + id
+	if id == "" || id == p.Labels["apps.kruise.io/cloneset-instance-id"] || p.Annotations[common.MigrationSlot] != key || p.Annotations["matrixone.cloud/migration-phase"] != "creating" {
+		return ""
+	}
+	start, err := time.Parse(time.RFC3339, p.Annotations["matrixone.cloud/migration-phase-updated-at"])
+	if err != nil || time.Since(start) < 0 || time.Since(start) >= 10*time.Minute {
+		return ""
+	}
+	return key
+}
+
+func nextSlot(previous string, requests []string, present map[string]bool) string {
+	chosen := ""
+	for _, request := range requests {
+		_, id, ok := strings.Cut(request, "/")
+		if !ok || id == "" || present[id] {
+			continue
+		}
+		if request == previous {
+			return request
+		}
+		if chosen == "" || request < chosen {
+			chosen = request
+		}
+	}
+	return chosen
+}
+
+func pendingFailure(p *corev1.Pod) bool {
+	if p.Status.Phase != corev1.PodPending || p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseUnknown {
+		return false
+	}
+	for _, s := range p.Status.ContainerStatuses {
+		if w := s.State.Waiting; w != nil && (w.Reason == "ImagePullBackOff" || w.Reason == "ErrImagePull") {
+			return true
+		}
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == "Unschedulable" {
+			return true
+		}
+	}
+	return false
+}
+
+func stalledStartup(p *corev1.Pod) bool {
+	return !p.CreationTimestamp.IsZero() && time.Since(p.CreationTimestamp.Time) >= 30*time.Minute && pendingFailure(p)
+}
+
 // TODO(aylei): rethink here, operator should try it best to reuse cache
-func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alpha1.CNSet, claims map[string]bool) (int32, error) {
+func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alpha1.CNSet, claims map[string]bool) (int32, bool, error) {
 	if cnSet.Status.LabelSelector == "" {
-		return cnSet.Spec.Replicas, recon.ErrReSync("waiting for legacy selector", 5*time.Second)
+		return cnSet.Spec.Replicas, false, recon.ErrReSync("waiting for legacy selector", 5*time.Second)
 	}
 	uid, rv := cnSet.UID, cnSet.ResourceVersion
 	var replicas int32
+	var recheck, requested, arrived bool
+	grant := cnSet.Annotations[common.MigrationSlot]
+	_, targetID, _ := strings.Cut(grant, "/")
 	var toDelete []string
 	err := iterateCNSetLivePods(ctx, cnSet, func(p *corev1.Pod) error {
-		// TODO(aylei): reclaim timeout logic
+		// A template change can turn the source set into a legacy set
+		// between the reservation and target creation. Do not revoke an
+		// outstanding grant or force its source through a second handoff.
+		if grant != "" {
+			arrived = arrived || p.Labels["apps.kruise.io/cloneset-instance-id"] == targetID
+			if slotRequest(p, claims) == grant {
+				requested = true
+				replicas++
+				return nil
+			}
+		}
+		if pendingFailure(p) && !stalledStartup(p) && !claims[p.Name] && p.Labels[v1alpha1.PodClaimedByLabel] == "" {
+			recheck = true
+		}
 		if podInUse(p) {
 			// keep in-use CN but try reclaim the cnclaim
 			if err := r.reclaimLegacyCNClaim(ctx, p); err != nil {
@@ -220,8 +335,8 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 			}
 			replicas++
 		} else if !claims[p.Name] && p.Labels[v1alpha1.PodClaimedByLabel] == "" &&
-			(p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle || p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) {
-			if p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle {
+			(p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle || p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || stalledStartup(p)) {
+			if p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseTerminating {
 				// Race the claimant on the Pod's resource version, as for the current set.
 				p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseTerminating
 				if err := ctx.Update(p); err != nil {
@@ -235,13 +350,17 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 		return nil
 	})
 	if err != nil {
-		return replicas, errors.Wrap(err, 0)
+		return replicas, false, errors.Wrap(err, 0)
+	}
+	if requested && !arrived {
+		return max(cnSet.Spec.Replicas, replicas+1), true, nil
 	}
 	// clean unused CNSet
 	if err := recon.CreateOwnedOrUpdate(ctx, cnSet, func() error {
 		if cnSet.UID != uid || cnSet.ResourceVersion != rv {
 			return recon.ErrReSync("legacy CNSet changed", time.Second*5)
 		}
+		delete(cnSet.Annotations, common.MigrationSlot)
 		cnSet.Spec.Replicas = replicas
 		cnSet.Spec.PodsToDelete = toDelete
 		if cnSet.Spec.Overlay == nil {
@@ -253,22 +372,22 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 		cnSet.Spec.Overlay.PodLabels[v1alpha1.PodOutdatedLabel] = "y"
 		return nil
 	}); err != nil {
-		return replicas, errors.Wrap(err, 0)
+		return replicas, false, errors.Wrap(err, 0)
 	}
 	directOrphans := &corev1.PodList{}
 	if err := ctx.List(directOrphans, client.InNamespace(cnSet.Namespace), client.MatchingLabels(map[string]string{
 		common.InstanceLabelKey: cnSet.Name,
 		v1alpha1.DirectPodLabel: "y",
 	})); err != nil {
-		return 0, errors.Wrap(err, 0)
+		return 0, false, errors.Wrap(err, 0)
 	}
 	// legacy CNSet is scaled to zero the scaling has been done, GC it
 	if len(toDelete) == 0 && cnSet.Spec.Replicas == 0 && cnSet.Status.Replicas == 0 && len(directOrphans.Items) == 0 {
 		if err := ctx.Delete(cnSet, client.Preconditions{UID: &cnSet.UID, ResourceVersion: &cnSet.ResourceVersion}); err != nil {
-			return replicas, errors.Wrap(err, 0)
+			return replicas, false, errors.Wrap(err, 0)
 		}
 	}
-	return replicas, nil
+	return replicas, recheck, nil
 }
 
 func (r *Actor) reclaimLegacyCNClaim(ctx *recon.Context[*v1alpha1.CNPool], pod *corev1.Pod) error {
@@ -317,7 +436,15 @@ func poolDemand(cli recon.KubeClient, pool *v1alpha1.CNPool) (map[string]bool, i
 		if c.Spec.SourcePod != nil {
 			used[c.Spec.SourcePod.PodName] = true
 		}
-		if (c.Labels[v1alpha1.PoolNameLabel] == pool.Name || c.Spec.PoolName == pool.Name) && c.Status.Phase == v1alpha1.CNClaimPhasePending {
+		selected := false
+		if c.Spec.PoolName == "" && c.Spec.Selector != nil && c.Status.Phase == v1alpha1.CNClaimPhasePending {
+			selector, err := metav1.LabelSelectorAsSelector(c.Spec.Selector)
+			if err != nil {
+				return nil, 0, err
+			}
+			selected = selector.Matches(labels.Set(pool.Labels))
+		}
+		if (selected || c.Labels[v1alpha1.PoolNameLabel] == pool.Name || c.Spec.PoolName == pool.Name) && c.Status.Phase == v1alpha1.CNClaimPhasePending {
 			pending++
 		}
 	}
