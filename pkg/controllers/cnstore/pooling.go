@@ -52,12 +52,15 @@ func (c *withCNSet) poolingCNReconcile(ctx *recon.Context[*corev1.Pod]) error {
 			return errors.Wrap(err, 0)
 		}
 		if time.Since(parsed) > c.cn.Spec.ScalingConfig.GetStoreDrainTimeout() {
-			ctx.Log.Info("drain pool pod timeout, delete it to avoid workload intervention")
+			score, _ := common.GetStoreScore(pod)
+			ctx.Log.Info("pool reclaim timeout, requesting graceful eviction",
+				"elapsed", time.Since(parsed), "timeout", c.cn.Spec.ScalingConfig.GetStoreDrainTimeout(),
+				"lastObservation", drainObservation(score))
 			// handle graceful logic in OnPreparingStop()
 			return evictPoolPodGracefully(ctx, pod)
 		}
 		if time.Since(parsed) > storeDrainTakesLongDuration {
-			c.diagnosisDraining(ctx, uid)
+			c.diagnosisDraining(ctx, uid, "pool reclaim", time.Since(parsed), c.cn.Spec.ScalingConfig.GetStoreDrainTimeout())
 		}
 		if time.Since(parsed) < c.cn.Spec.ScalingConfig.GetMinDelayDuration() {
 			return recon.ErrReSync("wait min delay duration", retryInterval)

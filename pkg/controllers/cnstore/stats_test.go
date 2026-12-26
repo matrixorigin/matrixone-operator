@@ -24,6 +24,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/matrixorigin/matrixone-operator/pkg/controllers/common"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
+	statuspb "github.com/matrixorigin/matrixone/pkg/pb/status"
 )
 
 type fakeQueryClient struct {
@@ -121,5 +122,40 @@ func TestCollectQueryStatsFailClosed(t *testing.T) {
 				t.Fatalf("replica calls = %d, want %d", tt.query.replicaCalls, tt.replicaCalls)
 			}
 		})
+	}
+}
+
+func TestDrainObservation(t *testing.T) {
+	for _, tc := range []struct {
+		score *common.StoreScore
+		want  string
+	}{
+		{nil, "unavailable"},
+		{&common.StoreScore{SessionCount: 4, PipelineObserved: true, ReplicaObserved: true, ReplicaCount: 1}, "sessions=unknown pipelines=0 replicas=1"},
+		{&common.StoreScore{SessionObserved: true, SessionCount: 3, PipelineCount: 2}, "sessions=3 pipelines=unknown replicas=unknown"},
+		{&common.StoreScore{SessionObserved: true, PipelineObserved: true, ReplicaObserved: true}, "sessions=0 pipelines=0 replicas=0"},
+	} {
+		if got := drainObservation(tc.score); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestDrainSessionCounts(t *testing.T) {
+	sessions := []*statuspb.Session{
+		{FromProxy: true, Account: "sys", TxnID: "one"},
+		{FromProxy: true, Account: "example"},
+		{Account: "example", TxnID: "two"},
+		{Account: "example"},
+		{TxnID: "ignored"},
+	}
+	for _, tc := range []struct {
+		source bool
+		want   int
+	}{{true, 2}, {false, 3}} {
+		n, withTxn := drainSessionCounts(sessions, tc.source)
+		if n != tc.want || withTxn != 1 {
+			t.Fatalf("source=%t: got %d sessions, %d with transaction IDs", tc.source, n, withTxn)
+		}
 	}
 }
