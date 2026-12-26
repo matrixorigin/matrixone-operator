@@ -238,11 +238,14 @@ func TestScaleInAlreadyTerminating(t *testing.T) {
 		name                                                                       string
 		spec, idle, terminating, bound, pending, target, wantReplicas, wantDeletes int32
 	}{
+		{"starting not spare", 4, 2, 2, 0, 0, 2, 4, 0},
+		{"deleting legacy", 1, 0, 0, 1, 1, 1, 3, 0},
+		{"saturated", 1, 0, 0, 1, 0, 1, 1, 0},
 		{"partial reconcile", 10, 5, 5, 0, 0, 2, 2, 8},
 		{"already accounted", 5, 5, 5, 0, 0, 2, 2, 8},
 		{"old spec after all marks", 10, 2, 8, 0, 0, 2, 2, 8},
 		{"keep bound", 10, 5, 3, 2, 0, 2, 4, 6},
-		{"pending pauses scale in", 10, 5, 5, 0, 1, 2, 10, 5},
+		{"pending pauses scale in", 10, 5, 5, 0, 1, 2, 5, 5},
 		{"scale out", 2, 1, 1, 0, 0, 3, 3, 1},
 		{"zero idle target", 5, 3, 2, 0, 0, 0, 0, 5},
 	} {
@@ -251,6 +254,9 @@ func TestScaleInAlreadyTerminating(t *testing.T) {
 			pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
 			pool.Kind = "CNPool"
 			pool.Spec.Strategy.ScaleStrategy.MaxIdle = tc.target
+			if tc.name == "saturated" {
+				pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(1))
+			}
 			set, err := buildCNSet(pool)
 			g.Expect(err).NotTo(HaveOccurred())
 			set.Spec.Replicas = tc.spec
@@ -258,9 +264,21 @@ func TestScaleInAlreadyTerminating(t *testing.T) {
 			set.UID = types.UID(set.Name + "-id")
 			set.OwnerReferences = testOwner(pool.Name, "CNPool")
 			objs := []client.Object{pool, set, testClone(set.Name)}
+			if tc.name == "deleting legacy" {
+				old := set.DeepCopy()
+				old.Name = "previous"
+				old.UID = "previous"
+				old.Finalizers = []string{"waiting"}
+				now := metav1.Now()
+				old.DeletionTimestamp = &now
+				objs = append(objs, old)
+			}
 			for phase, n := range map[string]int32{v1alpha1.CNPodPhaseIdle: tc.idle, v1alpha1.CNPodPhaseTerminating: tc.terminating, v1alpha1.CNPodPhaseBound: tc.bound} {
 				for i := int32(0); i < n; i++ {
 					pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", len(objs)), Namespace: "test", Labels: map[string]string{"set": "current", v1alpha1.CNPodPhaseLabel: phase}}}
+					if tc.name == "starting not spare" && phase == v1alpha1.CNPodPhaseTerminating {
+						pod.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseUnknown
+					}
 					pod.Labels[v1alpha1.PoolNameLabel] = pool.Name
 					pod.OwnerReferences = testOwner(set.Name+"-cn", "CloneSet")
 					objs = append(objs, pod)
@@ -325,7 +343,7 @@ func TestScaleProtectsReferencedPods(t *testing.T) {
 			cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, testClone(set.Name), p, claim).Build()
 			for i := 0; i < 2; i++ {
 				err = (&Actor{Logger: logr.Discard()}).Sync(fake.NewContext(pool, cli, nil))
-				if tc == "foreign" || tc == "stale-owner" || tc == "missing-phase" {
+				if tc == "foreign" || tc == "stale-owner" {
 					g.Expect(err).To(HaveOccurred())
 				} else {
 					g.Expect(err).NotTo(HaveOccurred())

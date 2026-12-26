@@ -74,8 +74,16 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 	var current *v1alpha1.CNSet
 	for i := range csList.Items {
 		cs := csList.Items[i]
-		if cs.UID == "" || !metav1.IsControlledBy(&cs, p) || cs.DeletionTimestamp != nil {
+		if cs.UID == "" || !metav1.IsControlledBy(&cs, p) {
 			return recon.ErrReSync("waiting for owned CNSet", time.Second*5)
+		}
+		if cs.DeletionTimestamp != nil {
+			if cs.Name == desired.Name {
+				return recon.ErrReSync("current CNSet is being deleted", 5*time.Second)
+			}
+			// A finalizing legacy set still consumes quota but cannot be updated.
+			totalPods += max(cs.Spec.Replicas, cs.Status.Replicas)
+			continue
 		}
 		if cs.Name == desired.Name {
 			current = &cs
@@ -107,6 +115,8 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		err := iterateCNSetLivePods(ctx, current, func(p *corev1.Pod) error {
 			if podInUse(p) || claims[p.Name] || p.Labels[v1alpha1.PodClaimedByLabel] != "" {
 				inUse++
+			} else if p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+				terminatingPods = append(terminatingPods, p)
 			} else if p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseUnknown {
 				// New pool Pods start Unknown. They count towards warm capacity but
 				// cannot be selected for deletion until the store reports Idle.
@@ -117,7 +127,9 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 				ctx.Log.Info("find pod still in terminating state", "pod", p.Name)
 				terminatingPods = append(terminatingPods, p)
 			} else {
-				return recon.ErrReSync("invalid CN phase", 5*time.Second)
+				// Never select a malformed Pod for scale-in or let it consume
+				// another Pod's warm slot.
+				starting++
 			}
 			return nil
 		})
@@ -126,12 +138,11 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		}
 	}
 
-	desiredReplicas := inUse + pendingClaims + p.Spec.Strategy.ScaleStrategy.MaxIdle
+	// Bound warm capacity by remaining quota. Never shrink a live claim to
+	// make room for a spare. Starting Pods must not displace healthy idle Pods.
+	available := max(maxPods-totalPods, 0)
+	desiredReplicas := max(inUse, min(available, inUse+pendingClaims+p.Spec.Strategy.ScaleStrategy.MaxIdle))
 	activeReplicas := inUse + int32(len(idlePods)) + starting
-	totalPods += desiredReplicas
-	if totalPods > maxPods {
-		return recon.ErrReSync(fmt.Sprintf("Pool %s has reached MaxPods limit %d, total Pods: %d, requeue", p.Name, totalPods, maxPods), time.Minute)
-	}
 	// ensure and scale desired CNSet to provide enough CN pods
 	err = recon.CreateOwnedOrUpdate(ctx, desired, func() error {
 		// apply update, since the CNSet revision hash is not changed, this must be an inplace-update
@@ -147,19 +158,12 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		// sync terminating pods to delete
 		desired.Spec.PodsToDelete = podNames(terminatingPods)
 		if desiredReplicas <= specReplicas {
-			// CNSet is going to be scaled-in
+			// Reconcile previously marked Pods even with pending demand, but
+			// do not mark another idle Pod while a claim is outstanding.
+			scaleInCount := max(int32(len(idlePods))-p.Spec.Strategy.ScaleStrategy.MaxIdle, 0)
 			if pendingClaims > 0 {
-				// don't scale-in if we still have pending claims
-				ctx.Log.Info("pool has enough pods but there's still pending claims, pause scale-in",
-					"current replicas", desired.Spec.Replicas,
-					"desired replicas", desiredReplicas,
-					"pending claims", pendingClaims,
-					"in use pods", inUse)
-				return nil
+				scaleInCount = 0
 			}
-			// A prior pass may have marked pods before its CNSet write failed.
-			// Only live, unmarked surplus can be selected for a new deletion.
-			scaleInCount := max(activeReplicas-desiredReplicas, 0)
 			sortPodByDeletionOrder(idlePods)
 			if int32(len(idlePods)) > scaleInCount {
 				// pick first N to scale-in
@@ -216,7 +220,14 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 			}
 			replicas++
 		} else if !claims[p.Name] && p.Labels[v1alpha1.PodClaimedByLabel] == "" &&
-			(p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle || p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating) {
+			(p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle || p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded) {
+			if p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle {
+				// Race the claimant on the Pod's resource version, as for the current set.
+				p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseTerminating
+				if err := ctx.Update(p); err != nil {
+					return err
+				}
+			}
 			toDelete = append(toDelete, p.Name)
 		} else {
 			replicas++
@@ -306,7 +317,7 @@ func poolDemand(cli recon.KubeClient, pool *v1alpha1.CNPool) (map[string]bool, i
 		if c.Spec.SourcePod != nil {
 			used[c.Spec.SourcePod.PodName] = true
 		}
-		if c.Labels[v1alpha1.PoolNameLabel] == pool.Name && c.Status.Phase == v1alpha1.CNClaimPhasePending {
+		if (c.Labels[v1alpha1.PoolNameLabel] == pool.Name || c.Spec.PoolName == pool.Name) && c.Status.Phase == v1alpha1.CNClaimPhasePending {
 			pending++
 		}
 	}
