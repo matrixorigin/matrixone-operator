@@ -42,18 +42,59 @@ func TestCNPoolWebhookValidatesNestedUDFWorkerPolicy(t *testing.T) {
 	}}
 	// Remove the unrelated required PodSet failure so the assertion below
 	// specifically exercises the nested policy path.
-	if errs := (&cnPoolValidator{}).validate(p); len(errs) != 0 {
+	if errs := (&cnPoolValidator{}).validate(p, nil); len(errs) != 0 {
 		t.Fatalf("valid nested policy rejected: %v", errs)
 	}
 
 	p.Spec.Template.UDFWorker.Launcher = v1alpha1.UDFWorkerLauncherMOService
-	errs := (&cnPoolValidator{}).validate(p)
+	errs := (&cnPoolValidator{}).validate(p, nil)
 	if len(errs) == 0 || !strings.Contains(errs.ToAggregate().Error(), "UnsupportedSamePodMoServiceLauncher") {
 		t.Fatalf("nested policy errors = %v", errs)
 	}
 }
 
 func ptrString(v string) *string { return &v }
+
+func TestCNPoolWebhookLegacyVersionUpdates(t *testing.T) {
+	legacy := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool"}}
+	legacy.Spec.Template.Image = "matrixone:nightly-legacy"
+	legacy.Spec.Deps.ExternalLogSet = &v1alpha1.ExternalLogSet{HAKeeperEndpoint: "log:32001"}
+	validator := &cnPoolValidator{}
+	if _, err := validator.ValidateCreate(context.Background(), legacy); err == nil || !strings.Contains(err.Error(), "spec.template.semanticVersion") {
+		t.Fatalf("create with unversioned image: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*v1alpha1.CNPool)
+		want   string
+	}{
+		{name: "unrelated update", mutate: func(p *v1alpha1.CNPool) {
+			p.Annotations = map[string]string{"note": "updated"}
+			p.Spec.Strategy.ScaleStrategy.MaxIdle = 2
+		}},
+		{name: "changed unversioned image", mutate: func(p *v1alpha1.CNPool) {
+			p.Spec.Template.Image = "matrixone:another-nightly"
+		}, want: "spec.template.semanticVersion"},
+		{name: "changed invalid semantic version", mutate: func(p *v1alpha1.CNPool) {
+			p.Spec.Template.SemanticVersion = ptrString("invalid")
+		}, want: "spec.template.semanticVersion"},
+		{name: "changed valid version", mutate: func(p *v1alpha1.CNPool) {
+			p.Spec.Template.Image = "matrixone:1.2.3"
+		}},
+		{name: "other validation still applies", mutate: func(p *v1alpha1.CNPool) {
+			p.Spec.Template.NodeSelector = map[string]string{"invalid/key/extra": "value"}
+		}, want: "spec.template.nodeSelector"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			updated := legacy.DeepCopy()
+			tc.mutate(updated)
+			_, err := validator.ValidateUpdate(context.Background(), legacy, updated)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("validation error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
 
 // Exercise the real pool producer through the actual CNSet defaulter/validator,
 // without starting another API server for this deterministic revision transition.

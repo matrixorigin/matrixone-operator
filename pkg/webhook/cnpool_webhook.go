@@ -62,24 +62,32 @@ func (c *cnPoolValidator) ValidateCreate(_ context.Context, obj runtime.Object) 
 	if !ok {
 		return nil, unexpectedKindError("CNPool", obj)
 	}
-	return nil, invalidOrNil(c.validate(p), p)
+	return nil, invalidOrNil(c.validate(p, nil), p)
 }
 
-func (c *cnPoolValidator) ValidateUpdate(ctx context.Context, _, newObj runtime.Object) (admission.Warnings, error) {
-	return c.ValidateCreate(ctx, newObj)
+func (c *cnPoolValidator) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
+	oldPool, ok := oldObj.(*v1alpha1.CNPool)
+	if !ok {
+		return nil, unexpectedKindError("CNPool", oldObj)
+	}
+	p, ok := newObj.(*v1alpha1.CNPool)
+	if !ok {
+		return nil, unexpectedKindError("CNPool", newObj)
+	}
+	return nil, invalidOrNil(c.validate(p, &oldPool.Spec.Template.PodSet), p)
 }
 
 func (c *cnPoolValidator) ValidateDelete(_ context.Context, _ runtime.Object) (admission.Warnings, error) {
 	return nil, nil
 }
 
-func (c *cnPoolValidator) validate(p *v1alpha1.CNPool) field.ErrorList {
+func (c *cnPoolValidator) validate(p *v1alpha1.CNPool, oldPodSet *v1alpha1.PodSet) field.ErrorList {
 	var errs field.ErrorList
 	root := field.NewPath("spec")
 	errs = append(errs, validateLogSetRef(&p.Spec.Deps.LogSetRef, root.Child("deps"))...)
 	cn := &cnSetValidator{}
 	errs = append(errs, cn.ValidateSpecCreateAt(&p.Spec.Template, root.Child("template"))...)
-	errs = append(errs, validatePodSet(&p.Spec.Template.PodSet, root.Child("template"))...)
+	errs = append(errs, validatePodSet(&p.Spec.Template.PodSet, oldPodSet, root.Child("template"))...)
 	if policy := p.Spec.Template.UDFWorker; policy != nil && policy.Enabled {
 		for key := range p.Spec.PodLabels {
 			if common.IsUDFWorkerControllerOwnedPodLabel(key) {
