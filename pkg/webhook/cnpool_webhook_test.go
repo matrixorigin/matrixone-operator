@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone-operator/pkg/controllers/cnpool"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
@@ -134,6 +135,9 @@ func TestCNPoolRevisionMigrationPassesCNSetAdmission(t *testing.T) {
 			}
 			old := sets.Items[0].DeepCopy()
 			old.Status.Replicas = 1 // retain A until its existing Pod disappears
+			// Model the CNSet controller's observed selector before switching
+			// revisions; the pool must not reclaim an unobserved legacy set.
+			old.Status.LabelSelector = "matrixorigin.io/instance=" + old.Name
 			if err := cli.Status().Update(context.Background(), old); err != nil {
 				t.Fatal(err)
 			}
@@ -150,6 +154,18 @@ func TestCNPoolRevisionMigrationPassesCNSetAdmission(t *testing.T) {
 			}
 			if len(sets.Items) != 2 {
 				t.Fatalf("new revision not created: %d", len(sets.Items))
+			}
+			for i := range sets.Items {
+				current := &sets.Items[i]
+				if current.Name == old.Name {
+					continue
+				}
+				// Observe B before testing the rollback from B to A as well.
+				current.Status.LabelSelector = "matrixorigin.io/instance=" + current.Name
+				current.Status.Replicas = 1
+				if err := cli.Status().Update(context.Background(), current); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := cli.Get(context.Background(), client.ObjectKeyFromObject(old), old); err != nil {
 				t.Fatal(err)
@@ -199,6 +215,9 @@ func (c *poolAdmissionClient) Create(ctx context.Context, obj client.Object, opt
 		if _, err := (&cnSetValidator{}).ValidateCreate(ctx, cn); err != nil {
 			return err
 		}
+		// The fake client does not assign the API server UID required by the
+		// pool controller's ownership check on subsequent reconciles.
+		cn.UID = types.UID(cn.Name + "-uid")
 		c.creates++
 	}
 	return c.Client.Create(ctx, obj, opts...)

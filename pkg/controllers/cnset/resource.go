@@ -32,6 +32,7 @@ import (
 	"github.com/openkruise/kruise-api/apps/pub"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // for MO < v1.0.0, service-address (and port) must be configured for each rpc service;

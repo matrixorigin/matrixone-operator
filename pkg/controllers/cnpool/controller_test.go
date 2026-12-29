@@ -723,16 +723,24 @@ func TestUpgradePoolAtCapacity(t *testing.T) {
 		t.Fatalf("unexpected upgrade rollout: %s", cs.Name)
 	}
 	delete(cs.Labels, v1alpha1.PoolNameLabel)
+	cs.UID = types.UID(cs.Name + "-id")
+	cs.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(p, v1alpha1.GroupVersion.WithKind("CNPool"))}
 	cs.Spec.Overlay.PodLabels[v1alpha1.PoolNameLabel] = p.Name
 	cs.Status.LabelSelector = "set=old"
 	cs.Spec.Replicas = 2
+	clone := testClone(cs.Name)
+	clone.Namespace = p.Namespace
 	pod := func(name, phase string) *corev1.Pod {
-		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: p.Namespace, Labels: map[string]string{"set": "old", v1alpha1.CNPodPhaseLabel: phase}}}
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: p.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(clone, v1alpha1.GroupVersion.WithKind("CloneSet"))},
+			Labels:          map[string]string{"set": "old", v1alpha1.PoolNameLabel: p.Name, v1alpha1.CNPodPhaseLabel: phase},
+		}}
 	}
-	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(p, cs, pod("healthy", v1alpha1.CNPodPhaseIdle), pod("old", v1alpha1.CNPodPhaseTerminating)).Build()
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(p, cs, clone, pod("healthy", v1alpha1.CNPodPhaseIdle), pod("old", v1alpha1.CNPodPhaseTerminating)).Build()
 	ctx := fake.NewContext(p, cli, nil)
-	if err := (&Actor{}).Sync(ctx); err == nil || !strings.Contains(err.Error(), "MaxPods") {
-		t.Fatalf("expected capacity requeue, got %v", err)
+	if err := (&Actor{}).Sync(ctx); err != nil {
+		t.Fatalf("reconcile pool at capacity: %v", err)
 	}
 	if err := cli.Get(ctx, client.ObjectKeyFromObject(cs), cs); err != nil {
 		t.Fatal(err)

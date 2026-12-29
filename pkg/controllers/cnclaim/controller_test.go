@@ -726,6 +726,34 @@ func TestSourceDrainRequiresLiveOwnership(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 }
 
+func TestPythonWorkerSourceReservations(t *testing.T) {
+	for _, tc := range []string{"source", "marked", "released", "worker-not-ready"} {
+		t.Run(tc, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			old := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: "test"}}
+			old.Spec.PodName = "dst"
+			claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "test"}}
+			claim.Spec.PoolName = "pool"
+			claim.Spec.Selector = &metav1.LabelSelector{}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "src", UID: "src", Namespace: "test", Labels: map[string]string{
+				v1alpha1.PoolNameLabel: "pool", v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseIdle,
+				v1alpha1.UDFWorkerEnabledLabel: v1alpha1.UDFWorkerEnabledValue,
+			}}}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: v1alpha1.ContainerUDFWorker, Ready: tc != "worker-not-ready", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+			if tc == "source" {
+				old.Spec.SourcePod = &v1alpha1.ClaimPodRef{PodName: pod.Name}
+			}
+			if tc == "marked" {
+				pod.Labels["matrixone.cloud/migration-requested"] = "y"
+			}
+			cli := newFakeClient(old, claim, pod)
+			got, err := (&Actor{}).selectCN(reconfake.NewContext(claim, cli, nil), nil)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got != nil).To(Equal(tc == "released"))
+		})
+	}
+}
+
 func TestNamedPythonPodBinding(t *testing.T) {
 	claim := &v1alpha1.CNClaim{}
 	claim.Name = "new"
