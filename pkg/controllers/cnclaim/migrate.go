@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -59,7 +60,15 @@ func (r *Actor) migrate(ctx *recon.Context[*v1alpha1.CNClaim]) error {
 		}
 		return recon.ErrReSync("source pod is still draining, requeue", migrationResyncInterval)
 	case v1alpha1.CNPodPhaseBound:
-		// use connection migration to migrate workload from source to target pod
+		// A previous release may already have rebound this name. Verify
+		// ownership before the HAKeeper RPC, not just at Pod patch time.
+		released, err := r.sourceReassigned(ctx, source)
+		if err != nil {
+			return err
+		}
+		if released {
+			return r.completeMigration(ctx)
+		}
 		ctx.Log.Info("start draining source pod", "pod", source.Name)
 		if err := r.reclaimCN(ctx, source); err != nil {
 			return err
@@ -107,4 +116,42 @@ func (r *Actor) completeMigration(ctx *recon.Context[*v1alpha1.CNClaim]) error {
 		return errors.Wrap(err, 0)
 	}
 	return nil
+}
+
+func (r *Actor) sourceReassigned(ctx *recon.Context[*v1alpha1.CNClaim], source *corev1.Pod) (bool, error) {
+	c := ctx.Obj
+	reader := r.claimReader(ctx)
+	claims := &v1alpha1.CNClaimList{}
+	if err := reader.List(ctx, claims, client.InNamespace(c.Namespace)); err != nil {
+		return false, err
+	}
+	current, transferred := false, false
+	for i := range claims.Items {
+		holder := &claims.Items[i]
+		if holder.Name == c.Name {
+			current = holder.UID == c.UID && holder.ResourceVersion == c.ResourceVersion && holder.DeletionTimestamp == nil &&
+				holder.Spec.SourcePod != nil && holder.Spec.SourcePod.PodName == source.Name && holder.Spec.PodName != source.Name
+			continue
+		}
+		if holder.Spec.PodName == source.Name {
+			if transferred || holder.DeletionTimestamp != nil || source.Labels[v1alpha1.PodClaimedByLabel] != holder.Name {
+				return false, errors.New("ambiguous migration source ownership")
+			}
+			transferred = true
+		}
+		if holder.Spec.SourcePod != nil && holder.Spec.SourcePod.PodName == source.Name {
+			return false, errors.New("multiple migrations reference source")
+		}
+	}
+	live := &corev1.Pod{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(source), live); err != nil {
+		return false, err
+	}
+	if !current || source.UID == "" || source.UID != live.UID || source.ResourceVersion != live.ResourceVersion || live.DeletionTimestamp != nil {
+		return false, recon.ErrReSync("migration source changed", migrationResyncInterval)
+	}
+	if !transferred && live.Labels[v1alpha1.PodClaimedByLabel] != c.Name {
+		return false, recon.ErrReSync("waiting for migration source owner", migrationResyncInterval)
+	}
+	return transferred, nil
 }

@@ -171,7 +171,7 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 			}
 		}
 	}
-	if cn.Spec.Replicas != *cs.Spec.Replicas ||
+	if cn.Spec.Replicas != *cs.Spec.Replicas || cn.Annotations[common.MigrationSlot] != cs.Annotations[common.MigrationSlot] ||
 		!equality.Semantic.DeepEqual(cn.Spec.PodsToDelete, cs.Spec.ScaleStrategy.PodsToDelete) {
 		return c.with(cs).Scale, nil
 	}
@@ -412,7 +412,9 @@ func syncCloneSet(ctx *recon.Context[*v1alpha1.CNSet], cs *kruisev1alpha1.CloneS
 
 	// scale-out without maxUnavailable limit to avoid unavailable pod abort the fail-over
 	cs.Spec.ScaleStrategy.DisablePVCReuse = !cn.Spec.GetReusePVC()
-	cs.Spec.ScaleStrategy.MaxUnavailable = nil
+	if cs.Annotations[common.MigrationSlot] == "" {
+		cs.Spec.ScaleStrategy.MaxUnavailable = nil
+	}
 	if cs.Spec.Lifecycle == nil {
 		cs.Spec.Lifecycle = &pub.Lifecycle{}
 	}
