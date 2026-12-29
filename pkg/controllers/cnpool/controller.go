@@ -104,7 +104,9 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 		// outdated direct pod, mark it
 		if p.Labels[common.InstanceLabelKey] != desired.Name {
 			ctx.Log.Info("direct pod outdated, reclaim", "pod", client.ObjectKeyFromObject(p))
-			if err := r.reclaimLegacyCNClaim(ctx, p); err != nil {
+			missing, err := r.reclaimLegacyCNClaim(ctx, p)
+			inspectLater = inspectLater || missing
+			if err != nil {
 				return err
 			}
 		}
@@ -137,7 +139,7 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 			}
 			if podInUse(p) || claims[p.Name] || p.Labels[v1alpha1.PodClaimedByLabel] != "" {
 				inUse++
-			} else if p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || stalledStartup(p) {
+			} else if stalledStartup(p) {
 				if p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseTerminating {
 					p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseTerminating
 					if err := ctx.Update(p); err != nil {
@@ -415,12 +417,14 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 		}
 		if podInUse(p) {
 			// keep in-use CN but try reclaim the cnclaim
-			if err := r.reclaimLegacyCNClaim(ctx, p); err != nil {
+			missing, err := r.reclaimLegacyCNClaim(ctx, p)
+			recheck = recheck || missing
+			if err != nil {
 				return err
 			}
 			replicas++
 		} else if !claims[p.Name] && p.Labels[v1alpha1.PodClaimedByLabel] == "" &&
-			(p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle || p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || stalledStartup(p)) {
+			(p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseIdle || p.Labels[v1alpha1.CNPodPhaseLabel] == v1alpha1.CNPodPhaseTerminating || stalledStartup(p)) {
 			if p.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseTerminating {
 				// Race the claimant on the Pod's resource version, as for the current set.
 				p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseTerminating
@@ -479,13 +483,13 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 	return replicas, recheck, nil
 }
 
-func (r *Actor) reclaimLegacyCNClaim(ctx *recon.Context[*v1alpha1.CNPool], pod *corev1.Pod) error {
+func (r *Actor) reclaimLegacyCNClaim(ctx *recon.Context[*v1alpha1.CNPool], pod *corev1.Pod) (bool, error) {
 	if pod.Labels[v1alpha1.CNPodPhaseLabel] != v1alpha1.CNPodPhaseBound {
-		return nil
+		return false, nil
 	}
 	claimName := pod.Labels[v1alpha1.PodClaimedByLabel]
 	if claimName == "" {
-		return nil
+		return false, nil
 	}
 	claim := &v1alpha1.CNClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -495,14 +499,17 @@ func (r *Actor) reclaimLegacyCNClaim(ctx *recon.Context[*v1alpha1.CNPool], pod *
 	}
 	if err := ctx.Get(client.ObjectKeyFromObject(claim), claim); err != nil {
 		if apierrors.IsNotFound(err) {
-			return errors.Errorf("CNClaim %s/%s not found while pod is bound", pod.Namespace, claimName)
+			// A stale cache or an orphan cannot authorize deletion.
+			// Keep counting this Pod against quota and let other sets progress.
+			ctx.Log.Info("retaining bound legacy CN without visible claim", "pod", pod.Name, "claim", claimName)
+			return true, nil
 		}
-		return errors.WrapPrefix(err, "error get claim", 0)
+		return false, errors.WrapPrefix(err, "error get claim", 0)
 	}
 	if claim.Spec.PodName != pod.Name || claim.Spec.SourcePod != nil {
-		return nil
+		return false, nil
 	}
-	return ctx.PatchStatus(claim, func() error {
+	return false, ctx.PatchStatus(claim, func() error {
 		claim.Status.Phase = v1alpha1.CNClaimPhaseOutdated
 		return nil
 	})
@@ -563,7 +570,10 @@ func iterateCNSetLivePods(cli recon.KubeClient, cnSet *v1alpha1.CNSet, fn func(p
 	var clone *kruise.CloneSet
 	for i := range podList.Items {
 		p := &podList.Items[i]
-		if p.DeletionTimestamp != nil || p.Labels[v1alpha1.DirectPodLabel] != "" {
+		// Match Kruise IsPodActive for both capacity and PodsToDelete.
+		// Kruise drops terminal names from its delete list; writing them
+		// back would also keep the next reservation from being granted.
+		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || p.Labels[v1alpha1.DirectPodLabel] != "" {
 			continue
 		}
 		if clone == nil {

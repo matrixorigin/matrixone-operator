@@ -19,6 +19,7 @@ import (
 	stderrors "errors"
 	"math/rand"
 	"testing"
+	"time"
 
 	reconfake "github.com/matrixorigin/controller-runtime/pkg/fake"
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
@@ -597,4 +598,71 @@ func Test_sortCNByPriority(t *testing.T) {
 			g.Expect(res).To(Equal(tt.order))
 		})
 	}
+}
+
+func TestReturningSourceCannotBeRebound(t *testing.T) {
+	for _, tc := range []string{"source", "marked", "released"} {
+		t.Run(tc, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			old := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: "test"}}
+			old.Spec.PodName = "dst"
+			c := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "test"}}
+			c.Spec.PoolName = "pool"
+			c.Spec.Selector = &metav1.LabelSelector{}
+			p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "src", UID: "src", Namespace: "test", Labels: map[string]string{v1alpha1.PoolNameLabel: "pool", v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseIdle}}}
+			if tc == "source" {
+				old.Spec.SourcePod = &v1alpha1.ClaimPodRef{PodName: p.Name}
+			}
+			if tc == "marked" {
+				p.Labels["matrixone.cloud/migration-requested"] = "y"
+			}
+			cli := newFakeClient(old, c, p)
+			got, err := (&Actor{}).selectCN(reconfake.NewContext(c, cli, nil), nil)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got != nil).To(Equal(tc == "released"))
+		})
+	}
+}
+func TestReboundSourceIsNotDrainedByPreviousOwner(t *testing.T) {
+	g := NewGomegaWithT(t)
+	stamp := metav1.NewTime(time.Now().Add(-time.Hour))
+	old := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "old", UID: "old", Namespace: "test"}}
+	old.Spec.PodName = "dst"
+	old.Spec.SourcePod = &v1alpha1.ClaimPodRef{PodName: "src"}
+	old.Status.Store.BoundTime = &stamp
+	fresh := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "fresh", UID: "fresh", Namespace: "test"}}
+	fresh.Spec.PodName = "src"
+	src := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "src", UID: "src", Namespace: "test", Labels: map[string]string{v1alpha1.PodClaimedByLabel: fresh.Name, v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseBound}}}
+	cli := newFakeClientBuilder(old, fresh, src).WithStatusSubresource(old).Build()
+	ctx := reconfake.NewContext(old, cli, nil)
+	g.Expect(ctx.Get(client.ObjectKeyFromObject(old), old)).To(Succeed())
+	g.Expect((&Actor{apiReader: cli}).migrate(ctx)).To(Succeed())
+	g.Expect(ctx.Get(client.ObjectKeyFromObject(old), old)).To(Succeed())
+	g.Expect(old.Spec.SourcePod).To(BeNil())
+	g.Expect(ctx.Get(client.ObjectKeyFromObject(src), src)).To(Succeed())
+	g.Expect(src.Labels[v1alpha1.PodClaimedByLabel]).To(Equal("fresh"))
+	g.Expect(src.Labels[v1alpha1.CNPodPhaseLabel]).To(Equal(v1alpha1.CNPodPhaseBound))
+}
+
+func TestSourceDrainRequiresLiveOwnership(t *testing.T) {
+	g := NewGomegaWithT(t)
+	c := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "owner", UID: "owner", Namespace: "test"}}
+	c.Spec.PodName = "dst"
+	c.Spec.SourcePod = &v1alpha1.ClaimPodRef{PodName: "src"}
+	src := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "src", UID: "src", Namespace: "test", Labels: map[string]string{v1alpha1.PodClaimedByLabel: c.Name, v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseBound}}}
+	cli := newFakeClient(c, src)
+	ctx := reconfake.NewContext(c, cli, nil)
+	g.Expect(ctx.Get(client.ObjectKeyFromObject(c), c)).To(Succeed())
+	g.Expect(ctx.Get(client.ObjectKeyFromObject(src), src)).To(Succeed())
+	actor := &Actor{apiReader: cli}
+	released, err := actor.sourceReassigned(ctx, src)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(released).To(BeFalse())
+	stale := src.DeepCopy()
+	src.Labels[v1alpha1.PodClaimedByLabel] = "other"
+	g.Expect(ctx.Update(src)).To(Succeed())
+	_, err = actor.sourceReassigned(ctx, stale)
+	g.Expect(err).To(HaveOccurred())
+	_, err = actor.sourceReassigned(ctx, src)
+	g.Expect(err).To(HaveOccurred())
 }

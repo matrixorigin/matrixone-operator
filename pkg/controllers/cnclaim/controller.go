@@ -154,6 +154,13 @@ func (r *Actor) claimCN(ctx *recon.Context[*v1alpha1.CNClaim], orphans []corev1.
 	return claimed, nil
 }
 
+func (r *Actor) claimReader(ctx *recon.Context[*v1alpha1.CNClaim]) client.Reader {
+	if r.apiReader != nil {
+		return r.apiReader
+	}
+	return ctx.Client
+}
+
 func (r *Actor) selectCN(ctx *recon.Context[*v1alpha1.CNClaim], orphans []corev1.Pod) (*corev1.Pod, error) {
 	c := ctx.Obj
 
@@ -172,23 +179,35 @@ func (r *Actor) selectCN(ctx *recon.Context[*v1alpha1.CNClaim], orphans []corev1
 		podSelector = podSelector.Add(common.MustEqual(v1alpha1.PoolNameLabel, c.Spec.PoolName))
 	}
 	// filter out outdated CN Pod
-	podSelector = podSelector.Add(common.MustNotHave(v1alpha1.PodOutdatedLabel))
+	podSelector = podSelector.Add(common.MustNotHave(v1alpha1.PodOutdatedLabel), common.MustNotHave("matrixone.cloud/migration-requested"))
 	idleCNs, err := common.ListPods(ctx, client.InNamespace(c.Namespace), client.MatchingLabelsSelector{Selector: podSelector})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, errors.WrapPrefix(err, "error list idle Pods", 0)
 	}
 
+	if len(idleCNs) == 0 {
+		return nil, nil
+	}
 	sortCNByPriority(c, idleCNs)
-	// Build an index once for every Pod reference held by other CNClaims.
-	claimIndex, err := buildPodClaimIndex(ctx, c.Namespace, c.Name)
-	if err != nil {
-		return nil, errors.WrapPrefix(err, "error building pod claim index", 0)
+	// A returning Pod can be Idle before its previous claim has cleared
+	// SourcePod. This is an exclusion, not ownership for Finalize.
+	list := &v1alpha1.CNClaimList{}
+	if err := r.claimReader(ctx).List(ctx, list, client.InNamespace(c.Namespace)); err != nil {
+		return nil, err
+	}
+	reserved := map[string]bool{}
+	for i := range list.Items {
+		other := &list.Items[i]
+		if other.Spec.SourcePod != nil {
+			reserved[other.Spec.SourcePod.PodName] = true
+		}
+		if other.Spec.PodName != "" {
+			reserved[other.Spec.PodName] = true
+		}
 	}
 	for i := range idleCNs {
 		pod := &idleCNs[i]
-		// skip pod already referenced by another CNClaim's spec.podName
-		if holders := claimIndex[pod.Name]; len(holders) > 0 {
-			ctx.Log.Info("skip pod claimed by other CNClaim", "podName", pod.Name, "holders", claimNames(holders))
+		if reserved[pod.Name] || pod.Labels[v1alpha1.PodClaimedByLabel] != "" || pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
 		if err := r.ensureOwnership(ctx, pod); err != nil {

@@ -405,7 +405,15 @@ func TestMigrationCapacityHandoff(t *testing.T) {
 	claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "test"}}
 	claim.Status.Phase = v1alpha1.CNClaimPhaseBound
 	claim.Spec.PodName, claim.Spec.PoolName = source.Name, pool.Name
-	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, testClone(set.Name), source, claim).Build()
+	// A failed peer may linger indefinitely even after Kruise replaces it.
+	// Its name must not block the next grant or be sent to PodsToDelete.
+	failed := source.DeepCopy()
+	failed.Name, failed.UID, failed.Status.Phase = "failed", "failed", corev1.PodFailed
+	failed.Annotations = nil
+	failed.Labels[instance] = "failed"
+	failed.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseIdle
+	delete(failed.Labels, v1alpha1.PodClaimedByLabel)
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, testClone(set.Name), source, claim, failed).Build()
 	syncPool := func(grant string) {
 		t.Helper()
 		err := (&Actor{Logger: logr.Discard()}).Sync(fake.NewContext(pool, cli, nil))
@@ -590,7 +598,20 @@ func TestReconcileSlotAfterSourceLoss(t *testing.T) {
 		pending := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "test"}}
 		pending.Spec.PoolName = pool.Name
 		pending.Status.Phase = v1alpha1.CNClaimPhasePending
-		cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, cs, target, claim, pending).WithStatusSubresource(claim).Build()
+		objects := []client.Object{pool, set, cs, target, claim, pending}
+		// Inactive peers still exist in the Pod cache. Kruise counts
+		// neither and discards their names from PodsToDelete.
+		for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodSucceeded} {
+			peer := target.DeepCopy()
+			peer.Name = "peer-" + string(phase)
+			peer.UID = types.UID(peer.Name)
+			peer.Status.Phase = phase
+			peer.Labels["apps.kruise.io/cloneset-instance-id"] = peer.Name
+			peer.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseIdle
+			delete(peer.Labels, v1alpha1.PodClaimedByLabel)
+			objects = append(objects, peer)
+		}
+		cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(objects...).WithStatusSubresource(claim).Build()
 		actor := &Actor{Logger: logr.Discard()}
 		ctx := fake.NewContext(pool, cli, nil)
 		if legacy {
@@ -609,5 +630,36 @@ func TestReconcileSlotAfterSourceLoss(t *testing.T) {
 		} else {
 			g.Expect(got.Spec.Replicas).To(Equal(int32(2)))
 		}
+	}
+}
+
+func TestOrphanKeepsLegacyQuotaWithoutBlockingCurrent(t *testing.T) {
+	g := NewGomegaWithT(t)
+	pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
+	pool.Kind = "CNPool"
+	pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(2))
+	current, err := buildCNSet(pool)
+	g.Expect(err).NotTo(HaveOccurred())
+	old := current.DeepCopy()
+	old.Name = "previous"
+	old.UID = "previous-id"
+	old.OwnerReferences = testOwner(pool.Name, "CNPool")
+	old.Status.LabelSelector = "set=old"
+	old.Status.Replicas = 1
+	old.Spec.Replicas = 1
+	cs := testClone(old.Name)
+	orphan := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "dst", UID: "dst", Namespace: "test", OwnerReferences: testOwner(cs.Name, "CloneSet"), Labels: map[string]string{"set": "old", v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseBound, v1alpha1.PodClaimedByLabel: "gone", v1alpha1.PoolNameLabel: pool.Name}}}
+	pending := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "test"}}
+	pending.Spec.PoolName = pool.Name
+	pending.Status.Phase = v1alpha1.CNClaimPhasePending
+	pool.Spec.Strategy.ScaleStrategy.MaxIdle = 1
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, old, cs, orphan, pending).Build()
+	ctx := fake.NewContext(pool, cli, nil)
+	err = (&Actor{}).Sync(ctx)
+	g.Expect(err).To(MatchError(ContainSubstring("recheck pool")))
+	for _, set := range []*v1alpha1.CNSet{old, current} {
+		g.Expect(ctx.Get(client.ObjectKeyFromObject(set), set)).To(Succeed())
+		g.Expect(set.Spec.Replicas).To(Equal(int32(1)))
+		g.Expect(set.Spec.PodsToDelete).To(BeEmpty())
 	}
 }
