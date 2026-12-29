@@ -35,6 +35,7 @@ import (
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	querypb "github.com/matrixorigin/matrixone/pkg/pb/query"
+	statuspb "github.com/matrixorigin/matrixone/pkg/pb/status"
 	"github.com/openkruise/kruise-api/apps/pub"
 	kruisev1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
@@ -183,7 +184,10 @@ func (c *withCNSet) OnPreparingStop(ctx *recon.Context[*corev1.Pod]) error {
 	}
 	// check whether timeout is reached
 	if time.Since(startTime) > sc.GetStoreDrainTimeout() {
-		ctx.Log.Info("store draining timeout, force delete CN", "uuid", uid)
+		score, _ := common.GetStoreScore(pod)
+		ctx.Log.Info("CN drain timeout reached, completing drain", "uuid", uid,
+			"elapsed", time.Since(startTime), "timeout", sc.GetStoreDrainTimeout(),
+			"lastObservation", drainObservation(score))
 		return c.completeDraining(ctx)
 	}
 
@@ -218,13 +222,17 @@ func (c *withCNSet) OnPreparingStop(ctx *recon.Context[*corev1.Pod]) error {
 		return c.completeDraining(ctx)
 	}
 	if time.Since(startTime) > storeDrainTakesLongDuration {
-		c.diagnosisDraining(ctx, uid)
+		stage := "connections and shards"
+		if connAndShardMigrated {
+			stage = "lock migration"
+		}
+		c.diagnosisDraining(ctx, uid, stage, time.Since(startTime), sc.GetStoreDrainTimeout())
 	}
 	return recon.ErrReSync("wait for CN store draining", retryInterval)
 }
 
-func (c *Controller) diagnosisDraining(ctx *recon.Context[*corev1.Pod], uid string) {
-	ctx.Log.Info("store draining takes too long, collect diagnostic info", "uuid", uid)
+func (c *Controller) diagnosisDraining(ctx *recon.Context[*corev1.Pod], uid, stage string, elapsed, limit time.Duration) {
+	ctx.Log.Info("CN drain still pending", "uuid", uid, "stage", stage, "elapsed", elapsed, "timeout", limit)
 	pod := ctx.Obj
 	if err := ctx.Patch(pod, func() error {
 		if pod.Annotations == nil {
@@ -235,6 +243,23 @@ func (c *Controller) diagnosisDraining(ctx *recon.Context[*corev1.Pod], uid stri
 	}); err != nil {
 		ctx.Log.Error(err, "error patching diagnos draining anno")
 	}
+}
+
+// Counts retained from a previous round are not current observations.
+func drainObservation(score *common.StoreScore) string {
+	if score == nil {
+		return "unavailable"
+	}
+	count := func(observed bool, n int) string {
+		if !observed {
+			return "unknown"
+		}
+		return strconv.Itoa(n)
+	}
+	return fmt.Sprintf("sessions=%s pipelines=%s replicas=%s",
+		count(score.SessionObserved, score.SessionCount),
+		count(score.PipelineObserved, score.PipelineCount),
+		count(score.ReplicaObserved, score.ReplicaCount))
 }
 
 func (c *withCNSet) handleConnectionDraining(ctx *recon.Context[*corev1.Pod], uid string, timeout context.Context, h *mocli.ClientSet) (bool, error) {
@@ -252,7 +277,7 @@ func (c *withCNSet) handleConnectionDraining(ctx *recon.Context[*corev1.Pod], ui
 	}
 
 	if !storeConnection.IsSafeToReclaim() {
-		ctx.Log.Info("wait store connection to be drained", "uuid", uid, "connections", storeConnection.SessionCount, "pipelines", storeConnection.PipelineCount, "replicas", storeConnection.ReplicaCount)
+		ctx.Log.Info("wait store connection to be drained", "uuid", uid, "observation", drainObservation(storeConnection))
 	}
 	return storeConnection.IsSafeToReclaim(), nil
 }
@@ -597,26 +622,30 @@ func (c *Controller) patchStoreStats(ctx *recon.Context[*corev1.Pod], sc *common
 }
 
 func (c *Controller) getSessionCount(queryAddress string, moVersion semver.Version, diagosis *connectionDiagnosis) (int, error) {
-	var count int
 	resp, err := c.queryCli.ShowProcessList(context.Background(), queryAddress)
 	if err != nil {
 		return 0, errors.WrapPrefix(err, "show processlist", 0)
 	}
-	for _, sess := range resp.GetSessions() {
-		if v1alpha1.HasMOFeature(moVersion, v1alpha1.MOFeatureSessionSource) {
-			if sess.FromProxy {
-				count++
-			}
-		} else {
-			if sess.Account != "" && sess.Account != "sys" {
-				count++
-			}
-		}
-	}
+	count, withTxn := drainSessionCounts(resp.GetSessions(), v1alpha1.HasMOFeature(moVersion, v1alpha1.MOFeatureSessionSource))
 	if diagosis.Enabled && count > 0 {
-		diagosis.Logger.Info("CN sessions", "count", count, "detail", resp.GetSessions())
+		diagosis.Logger.Info("CN sessions", "count", count, "sessionsWithTxnID", withTxn)
 	}
 	return count, nil
+}
+
+// Count only sessions considered by the drain policy. A reported transaction
+// ID is diagnostic information alone; lock migration has its own readiness RPC.
+func drainSessionCounts(sessions []*statuspb.Session, hasSource bool) (count, withTxn int) {
+	for _, sess := range sessions {
+		if (hasSource && !sess.FromProxy) || (!hasSource && (sess.Account == "" || sess.Account == "sys")) {
+			continue
+		}
+		count++
+		if sess.TxnID != "" {
+			withTxn++
+		}
+	}
+	return count, withTxn
 }
 
 func (c *Controller) getReplicaCount(queryAddress string, diagosis *connectionDiagnosis) (int, error) {
