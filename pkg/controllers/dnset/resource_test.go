@@ -15,7 +15,13 @@
 package dnset
 
 import (
+	"bytes"
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
@@ -386,4 +392,46 @@ memory-capacity = "user-value"
 	g.Expect(config).To(ContainSubstring(`custom-key = "keep-me"`))
 	g.Expect(config).To(ContainSubstring(`memory-capacity = "1GiB"`))
 	g.Expect(config).NotTo(ContainSubstring(`memory-capacity = "user-value"`))
+}
+
+func TestDNStartupDNS(t *testing.T) {
+	var rendered bytes.Buffer
+	if err := startScriptTpl.Execute(&rendered, model{ConfigAlias: "tn", ConfigFilePath: "/dev/null"}); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the rendered entrypoint up to the service launch, using only
+	// temporary files. Stub config editing, DNS and sleep on the test host.
+	script, _, ok := strings.Cut(rendered.String(), "\nexec /mo-service ")
+	if !ok {
+		t.Fatal("missing service launch")
+	}
+	for _, tc := range []struct{ successAt, calls, code int }{
+		{1, 1, 0}, {30, 30, 0}, {31, 31, 0}, {60, 60, 0}, {61, 60, 1},
+	} {
+		t.Run(fmt.Sprint(tc.successAt), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			const mock = `calls=0
+sleeps=0
+sed() { :; }
+sleep() { sleeps=$((sleeps+1)); [ "$1" = 1 ]; }
+nslookup() {
+    calls=$((calls+1))
+    [ "$1" = "tn-0.headless.test.svc" ] && [ "$calls" -eq "$sleeps" ] && [ "$calls" -eq "$success" ]
+}
+trap 'echo "$calls $sleeps" >&3' EXIT
+exec 3>&1 >/dev/null
+`
+			cmd := exec.CommandContext(ctx, "/bin/sh", "-c", mock+script)
+			cmd.Env = []string{
+				"POD_NAME=tn-0", "HEADLESS_SERVICE_NAME=headless", "NAMESPACE=test",
+				"TMPDIR=" + t.TempDir(), fmt.Sprintf("success=%d", tc.successAt),
+			}
+			out, err := cmd.Output()
+			want := fmt.Sprintf("%d %d", tc.calls, tc.calls)
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.code || strings.TrimSpace(string(out)) != want {
+				t.Fatalf("got counts %q, %v, want %d probes and sleeps with exit %d", out, err, tc.calls, tc.code)
+			}
+		})
+	}
 }
