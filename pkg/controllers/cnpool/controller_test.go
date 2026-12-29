@@ -536,3 +536,78 @@ func TestPendingClaimSelectsPodLabels(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+func TestSlotAfterPeerLoss(t *testing.T) {
+	g := NewGomegaWithT(t)
+	set := &v1alpha1.CNSet{ObjectMeta: metav1.ObjectMeta{Name: "current", Namespace: "test", UID: "current-id", Annotations: map[string]string{"matrixone.cloud/migration-slot": "src/dst"}}}
+	set.Spec.Replicas = 5
+	cs := testClone(set.Name)
+	cs.Spec.Replicas = utils.PtrTo(int32(5))
+	cs.Generation = 2
+	cs.Status.ObservedGeneration = 2
+	cs.Status.Replicas = 4
+	check := func(live int32, age time.Duration, hold bool) {
+		cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(cs).Build()
+		for _, requested := range []bool{false, true} {
+			got, err := holdSlot(fake.NewContext(set, cli, nil), set, requested, true, live, metav1.NewTime(time.Now().Add(-age)))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got).To(Equal(hold))
+		}
+	}
+	check(4, time.Second, true)
+	check(5, time.Hour, true)
+	check(3, time.Hour, true)
+	check(4, time.Minute, false)
+	cs.Status.ObservedGeneration = 1
+	check(4, time.Hour, true)
+}
+
+func TestReconcileSlotAfterSourceLoss(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		g := NewGomegaWithT(t)
+		pool := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "test", UID: "pool-id"}}
+		pool.Kind = "CNPool"
+		pool.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(4))
+		set, err := buildCNSet(pool)
+		g.Expect(err).NotTo(HaveOccurred())
+		set.UID = types.UID(set.Name + "-id")
+		set.OwnerReferences = testOwner(pool.Name, "CNPool")
+		const slot = "matrixone.cloud/migration-slot"
+		set.Annotations = map[string]string{slot: "source/new"}
+		set.Spec.Replicas = 2
+		set.Status.LabelSelector = "set=current"
+		cs := testClone(set.Name)
+		cs.Spec.Replicas = utils.PtrTo(int32(2))
+		cs.Status.Replicas = 1
+		target := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: "new", Namespace: "test", UID: "target", OwnerReferences: testOwner(cs.Name, "CloneSet"),
+			CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+			Labels:            map[string]string{"set": "current", "apps.kruise.io/cloneset-instance-id": "new", v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseBound, v1alpha1.PoolNameLabel: "pool", v1alpha1.PodClaimedByLabel: "claim"},
+		}}
+		claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "test"}}
+		claim.Spec.PodName, claim.Spec.PoolName = target.Name, pool.Name
+		claim.Status.Phase = v1alpha1.CNClaimPhaseBound
+		pending := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "test"}}
+		pending.Spec.PoolName = pool.Name
+		pending.Status.Phase = v1alpha1.CNClaimPhasePending
+		cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(pool, set, cs, target, claim, pending).WithStatusSubresource(claim).Build()
+		actor := &Actor{Logger: logr.Discard()}
+		ctx := fake.NewContext(pool, cli, nil)
+		if legacy {
+			g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(set), set)).To(Succeed())
+			_, _, err = actor.syncLegacySet(ctx, set, map[string]bool{"new": true})
+		} else {
+			err = actor.Sync(ctx)
+		}
+		g.Expect(err).NotTo(HaveOccurred())
+		got := &v1alpha1.CNSet{}
+		g.Expect(cli.Get(context.Background(), client.ObjectKeyFromObject(set), got)).To(Succeed())
+		g.Expect(got.Annotations[slot]).To(BeEmpty())
+		g.Expect(got.Spec.PodsToDelete).To(BeEmpty())
+		if legacy {
+			g.Expect(got.Spec.Replicas).To(Equal(int32(1)))
+		} else {
+			g.Expect(got.Spec.Replicas).To(Equal(int32(2)))
+		}
+	}
+}

@@ -116,11 +116,18 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 	var inUse, starting int32
 	var requests []string
 	present := map[string]bool{}
+	var live int32
+	var targetCreated metav1.Time
 	var idlePods []*corev1.Pod
 	var terminatingPods []*corev1.Pod
 	if current != nil {
 		err := iterateCNSetLivePods(ctx, current, func(p *corev1.Pod) error {
-			present[p.Labels["apps.kruise.io/cloneset-instance-id"]] = true
+			live++
+			id := p.Labels["apps.kruise.io/cloneset-instance-id"]
+			present[id] = true
+			if _, want, ok := strings.Cut(current.Annotations[common.MigrationSlot], "/"); ok && id == want {
+				targetCreated = p.CreationTimestamp
+			}
 			if p.Annotations[common.MigrationSlot] != "" && p.Annotations["matrixone.cloud/migration-phase"] == "creating" && slotRequest(p, claims) == "" {
 				// A clock skew or a lagging claim informer may hide a valid request.
 				inspectLater = true
@@ -165,7 +172,7 @@ func (r *Actor) Sync(ctx *recon.Context[*v1alpha1.CNPool]) error {
 	if current != nil {
 		grant := current.Annotations[common.MigrationSlot]
 		_, target, _ := strings.Cut(grant, "/")
-		hold, err := holdSlot(ctx, current, slices.Contains(requests, grant), present[target])
+		hold, err := holdSlot(ctx, current, slices.Contains(requests, grant), present[target], live, targetCreated)
 		if err != nil {
 			return err
 		}
@@ -300,7 +307,7 @@ func nextSlot(previous string, requests []string, present map[string]bool) strin
 
 // The Pod and CloneSet informers may observe creation in either order.
 // Never re-enable ordinary CloneSet scale-out while its view is still short.
-func holdSlot(cli recon.KubeClient, set *v1alpha1.CNSet, requested, arrived bool) (bool, error) {
+func holdSlot(cli recon.KubeClient, set *v1alpha1.CNSet, requested, arrived bool, live int32, created metav1.Time) (bool, error) {
 	grant := set.Annotations[common.MigrationSlot]
 	if grant == "" {
 		return false, nil
@@ -315,7 +322,16 @@ func holdSlot(cli recon.KubeClient, set *v1alpha1.CNSet, requested, arrived bool
 	if cs.UID == "" || cs.DeletionTimestamp != nil || !metav1.IsControlledBy(cs, set) {
 		return true, errors.New("unverified reservation owner")
 	}
-	return cs.Status.ObservedGeneration != cs.Generation || cs.Spec.Replicas == nil || *cs.Spec.Replicas != set.Spec.Replicas || cs.Status.Replicas < set.Spec.Replicas, nil
+	if cs.Status.ObservedGeneration != cs.Generation || cs.Spec.Replicas == nil || *cs.Spec.Replicas != set.Spec.Replicas {
+		return true, nil
+	}
+	if cs.Status.Replicas >= set.Spec.Replicas {
+		return false, nil
+	}
+	// A different Pod may have disappeared while the target was arriving.
+	// With maxUnavailable=0 Kruise cannot fill the gap. Wait out Pod watch
+	// lag and require both controllers to agree on the remaining population.
+	return live <= 0 || live != cs.Status.Replicas || created.IsZero() || time.Since(created.Time) < time.Minute, nil
 }
 
 func pendingFailure(p *corev1.Pod) bool {
@@ -373,6 +389,8 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 	uid, rv := cnSet.UID, cnSet.ResourceVersion
 	var replicas int32
 	var recheck, requested, arrived bool
+	var live int32
+	var targetCreated metav1.Time
 	grant := cnSet.Annotations[common.MigrationSlot]
 	_, targetID, _ := strings.Cut(grant, "/")
 	var toDelete []string
@@ -381,7 +399,11 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 		// between the reservation and target creation. Do not revoke an
 		// outstanding grant or force its source through a second handoff.
 		if grant != "" {
-			arrived = arrived || p.Labels["apps.kruise.io/cloneset-instance-id"] == targetID
+			live++
+			if p.Labels["apps.kruise.io/cloneset-instance-id"] == targetID {
+				arrived = true
+				targetCreated = p.CreationTimestamp
+			}
 			if slotRequest(p, claims) == grant {
 				requested = true
 				replicas++
@@ -415,7 +437,7 @@ func (r *Actor) syncLegacySet(ctx *recon.Context[*v1alpha1.CNPool], cnSet *v1alp
 	if err != nil {
 		return replicas, false, errors.Wrap(err, 0)
 	}
-	hold, err := holdSlot(ctx, cnSet, requested, arrived)
+	hold, err := holdSlot(ctx, cnSet, requested, arrived, live, targetCreated)
 	if err != nil {
 		return replicas, false, err
 	}
