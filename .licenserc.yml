@@ -34,4 +34,6 @@ header:
     - ".dockerignore"
     - 'pkg/webhook/corevalidation/validation.go'
     - '**/go.*'
+    # Producer wire fixture: JSON cannot contain a license comment.
+    - 'pkg/querycli/testdata/python_status_wire.json'
   comment: on-failure

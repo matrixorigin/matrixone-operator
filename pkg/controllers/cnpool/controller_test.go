@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	kruisev1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
 	kruisev1 "github.com/openkruise/kruise-api/apps/v1beta1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,6 +40,49 @@ import (
 
 	. "github.com/onsi/gomega"
 )
+
+func validPoolUDFWorkerPolicyForTest() *v1alpha1.UDFWorkerPolicy {
+	return &v1alpha1.UDFWorkerPolicy{
+		Enabled:  true,
+		Topology: v1alpha1.UDFWorkerTopologyPaired,
+		Launcher: v1alpha1.UDFWorkerLauncherPythonImage,
+		Worker: v1alpha1.UDFWorkerSpec{
+			Image: "registry.example/udf-worker@sha256:" + strings.Repeat("c", 64),
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("1"),
+				corev1.ResourceMemory: resource.MustParse("1Gi"),
+			}},
+		},
+		Client: v1alpha1.UDFClientConfig{AllowUnisolated: true},
+	}
+}
+
+func TestBuildCNSetKeepsPoolLifecycleLabelsOutOfUserOverlay(t *testing.T) {
+	p := &v1alpha1.CNPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-a", Namespace: "ns"},
+		Spec: v1alpha1.CNPoolSpec{
+			Template: v1alpha1.CNSetSpec{
+				PodSet:                 v1alpha1.PodSet{MainContainer: v1alpha1.MainContainer{Image: "matrixone@sha256:" + strings.Repeat("d", 64)}},
+				ConfigThatChangeCNSpec: v1alpha1.ConfigThatChangeCNSpec{UDFWorker: validPoolUDFWorkerPolicyForTest()},
+			},
+		},
+	}
+	got, err := buildCNSet(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Labels[v1alpha1.PoolNameLabel] != p.Name {
+		t.Fatalf("CNSet pool metadata label = %q, want %q", got.Labels[v1alpha1.PoolNameLabel], p.Name)
+	}
+	if got.Spec.Overlay != nil {
+		if _, ok := got.Spec.Overlay.PodLabels[v1alpha1.CNPodPhaseLabel]; ok {
+			t.Fatalf("CNSet overlay contains controller-owned phase label: %#v", got.Spec.Overlay.PodLabels)
+		}
+		if _, ok := got.Spec.Overlay.PodLabels[v1alpha1.PoolNameLabel]; ok {
+			t.Fatalf("CNSet overlay contains controller-owned pool label: %#v", got.Spec.Overlay.PodLabels)
+		}
+	}
+}
 
 func Test_sortPodByDeletionOrder(t *testing.T) {
 	now := time.Now()
@@ -661,5 +706,46 @@ func TestOrphanKeepsLegacyQuotaWithoutBlockingCurrent(t *testing.T) {
 		g.Expect(ctx.Get(client.ObjectKeyFromObject(set), set)).To(Succeed())
 		g.Expect(set.Spec.Replicas).To(Equal(int32(1)))
 		g.Expect(set.Spec.PodsToDelete).To(BeEmpty())
+	}
+}
+
+func TestUpgradePoolAtCapacity(t *testing.T) {
+	p := &v1alpha1.CNPool{ObjectMeta: metav1.ObjectMeta{Name: "legacy", Namespace: "ns", UID: "pool-uid"}}
+	p.Spec.Template.Image = "matrixone:1.2.0"
+	p.Spec.Strategy.ScaleStrategy.MaxIdle = 2
+	p.Spec.Strategy.ScaleStrategy.MaxPods = utils.PtrTo(int32(1))
+	cs, err := buildCNSet(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Revision produced by the pre-UDF controller with this template.
+	if cs.Name != "legacy-74c6dbdbd9" {
+		t.Fatalf("unexpected upgrade rollout: %s", cs.Name)
+	}
+	delete(cs.Labels, v1alpha1.PoolNameLabel)
+	cs.UID = types.UID(cs.Name + "-id")
+	cs.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(p, v1alpha1.GroupVersion.WithKind("CNPool"))}
+	cs.Spec.Overlay.PodLabels[v1alpha1.PoolNameLabel] = p.Name
+	cs.Status.LabelSelector = "set=old"
+	cs.Spec.Replicas = 2
+	clone := testClone(cs.Name)
+	clone.Namespace = p.Namespace
+	pod := func(name, phase string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: p.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(clone, v1alpha1.GroupVersion.WithKind("CloneSet"))},
+			Labels:          map[string]string{"set": "old", v1alpha1.PoolNameLabel: p.Name, v1alpha1.CNPodPhaseLabel: phase},
+		}}
+	}
+	cli := fake.KubeClientBuilder().WithScheme(newScheme()).WithObjects(p, cs, clone, pod("healthy", v1alpha1.CNPodPhaseIdle), pod("old", v1alpha1.CNPodPhaseTerminating)).Build()
+	ctx := fake.NewContext(p, cli, nil)
+	if err := (&Actor{}).Sync(ctx); err != nil {
+		t.Fatalf("reconcile pool at capacity: %v", err)
+	}
+	if err := cli.Get(ctx, client.ObjectKeyFromObject(cs), cs); err != nil {
+		t.Fatal(err)
+	}
+	if cs.Labels[v1alpha1.PoolNameLabel] != p.Name || cs.Spec.Replicas != 1 || len(cs.Spec.PodsToDelete) != 1 || cs.Spec.PodsToDelete[0] != "old" {
+		t.Fatalf("pool labels %v, replicas %d, deletions %v", cs.Labels, cs.Spec.Replicas, cs.Spec.PodsToDelete)
 	}
 }

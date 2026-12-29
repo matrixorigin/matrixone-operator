@@ -19,6 +19,16 @@ rules:
       - delete
       - patch
   - apiGroups:
+      - networking.k8s.io
+    resources:
+      - networkpolicies
+    verbs:
+      - get
+      - list
+      - watch
+      - patch
+      - delete
+  - apiGroups:
       - ""
     resources:
       - events

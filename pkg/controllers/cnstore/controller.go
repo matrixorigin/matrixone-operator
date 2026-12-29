@@ -23,6 +23,8 @@ import (
 	"strings"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/blang/semver/v4"
 	"github.com/go-errors/errors"
 	gerrors "github.com/go-errors/errors"
@@ -78,6 +80,7 @@ type queryClient interface {
 	ShowProcessList(context.Context, string) (*querypb.ShowProcessListResponse, error)
 	GetPipelineInfo(context.Context, string) (*querypb.GetPipelineInfoResponse, error)
 	GetReplicaCount(context.Context, string) (querypb.GetReplicaCountResponse, error)
+	GetPythonUdfStatus(context.Context, string) (*querycli.PythonUDFStatus, error)
 }
 
 type withCNSet struct {
@@ -87,7 +90,11 @@ type withCNSet struct {
 }
 
 func NewController(mgr *mocli.MORPCClientManager, qc *querycli.Client) *Controller {
-	return &Controller{clientMgr: mgr, queryCli: qc}
+	var query queryClient
+	if qc != nil {
+		query = qc
+	}
+	return &Controller{clientMgr: mgr, queryCli: query}
 }
 
 var _ recon.Actor[*corev1.Pod] = &Controller{}
@@ -107,13 +114,24 @@ func (c *Controller) OnDeleted(ctx *recon.Context[*corev1.Pod]) error {
 		// the Pod is deleted forcefully by a human operator. Normal cleanup must be done before we enter OnDeleted()
 		// to avoid zombie CN in HAKeeper.
 		ctx.Log.Info("call HAKeeper to remove CN store", "uuid", uid)
-		err = wc.withMOClientSet(ctx, func(timeout context.Context, h *mocli.ClientSet) error {
-			return h.Client.DeleteCNStore(timeout, logpb.DeleteCNStore{
-				StoreID: uid,
+		ls, resolveErr := common.ResolveLogSet(ctx, cnSet)
+		switch {
+		case apierrors.IsNotFound(resolveErr), ls != nil && ls.DeletionTimestamp != nil:
+		// There is no live HAKeeper to deregister from.
+		case resolveErr != nil:
+			err = resolveErr
+		default:
+			err = wc.withLogSet(ctx, ls, func(timeout context.Context, h *mocli.ClientSet) error {
+				return h.Client.DeleteCNStore(timeout, logpb.DeleteCNStore{
+					StoreID: uid,
+				})
 			})
-		})
+		}
 		if err != nil {
-			return errors.WrapPrefix(err, "error remove CN store", 0)
+			if cnSet.DeletionTimestamp == nil || pod.DeletionTimestamp == nil || time.Since(pod.DeletionTimestamp.Time) < 5*time.Minute {
+				return errors.WrapPrefix(err, "error remove CN store", 0)
+			}
+			ctx.Log.Error(err, "CNSet deletion exceeded CN store cleanup grace period")
 		}
 	} else {
 		ctx.Log.Info("error resolve CNSet of the deleted CN, skip", "error", err.Error())
@@ -543,7 +561,7 @@ func (c *withCNSet) syncStats(ctx *recon.Context[*corev1.Pod]) error {
 		// BeginObservation has already invalidated this round. Persist that state so
 		// IsSafeToReclaim remains the single reclaim-safety boundary, while preserving
 		// the existing state-sync behavior when the CN is absent from the cache.
-		return c.patchStoreStats(ctx, sc)
+		return c.patchStoreStats(ctx, sc, c.unavailablePythonUDFStatus(pod))
 	}
 
 	_, diagnosDraining := pod.Annotations[diagnosDrainingAnno]
@@ -553,7 +571,7 @@ func (c *withCNSet) syncStats(ctx *recon.Context[*corev1.Pod]) error {
 	}
 	c.collectQueryStats(sc, queryAddress, moVersion, diagosis)
 
-	return c.patchStoreStats(ctx, sc)
+	return c.patchStoreStats(ctx, sc, c.queryPythonUDFStatus(ctx.Context, pod, queryAddress))
 }
 
 // collectQueryStats updates one observation round. Each observation is marked
@@ -599,7 +617,7 @@ func (c *Controller) collectQueryStats(sc *common.StoreScore, queryAddress strin
 	}
 }
 
-func (c *Controller) patchStoreStats(ctx *recon.Context[*corev1.Pod], sc *common.StoreScore) error {
+func (c *withCNSet) patchStoreStats(ctx *recon.Context[*corev1.Pod], sc *common.StoreScore, status v1alpha1.UDFWorkerPodStatus) error {
 	pod := ctx.Obj
 	err := ctx.Patch(pod, func() error {
 		if err := common.SetStoreScore(pod, sc); err != nil {
@@ -613,7 +631,7 @@ func (c *Controller) patchStoreStats(ctx *recon.Context[*corev1.Pod], sc *common
 		// NB: store-connections anno is no longer used in mo-operator, but must be kept for external compatibility
 		// ref:
 		pod.Annotations[v1alpha1.StoreConnectionAnno] = strconv.Itoa(sc.PipelineCount + sc.SessionCount)
-		return nil
+		return c.setPythonUDFStatus(pod, status)
 	})
 	if err != nil {
 		return errors.WrapPrefix(err, "error patch stats to pod anno", 0)
@@ -671,11 +689,14 @@ func (c *Controller) getPipelineCount(queryAddress string, diagosis *connectionD
 }
 
 func (c *withCNSet) withMOClientSet(ctx *recon.Context[*corev1.Pod], fn func(context.Context, *mocli.ClientSet) error) error {
-	pod := ctx.Obj
 	ls, err := common.ResolveLogSet(ctx, c.cn)
 	if err != nil {
 		return errors.WrapPrefix(err, "error resolve logset", 0)
 	}
+	return c.withLogSet(ctx, ls, fn)
+}
+func (c *withCNSet) withLogSet(ctx *recon.Context[*corev1.Pod], ls *v1alpha1.LogSet, fn func(context.Context, *mocli.ClientSet) error) error {
+	pod := ctx.Obj
 	if !recon.IsReady(ls) {
 		return recon.ErrReSync(fmt.Sprintf("logset is not ready for Pod %s, cannot update CN labels", pod.Name), retryInterval)
 	}
@@ -750,7 +771,7 @@ func (annotationChangedExcludeStats) Update(e event.UpdateEvent) bool {
 	newAnnos := e.ObjectNew.GetAnnotations()
 	for k, v := range newAnnos {
 		// exclude stats
-		if k == common.DeletionCostAnno || k == v1alpha1.StoreConnectionAnno || k == v1alpha1.StoreScoreAnno {
+		if k == common.DeletionCostAnno || k == v1alpha1.StoreConnectionAnno || k == v1alpha1.StoreScoreAnno || k == v1alpha1.UDFWorkerStatusAnno {
 			continue
 		}
 		// only consider newly added annotations or annotation value change, deletion of annotation key

@@ -1,4 +1,4 @@
-// Copyright 2025 Matrix Origin
+// Copyright 2025-2026 Matrix Origin
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	. "github.com/onsi/ginkgo"
 	. "github.com/onsi/gomega"
 	admissionv1beta1 "k8s.io/api/admission/v1beta1"
@@ -45,6 +47,7 @@ import (
 
 var k8sClient client.Client
 var testEnv *envtest.Environment
+var testEnvStarted bool
 var ctx context.Context
 var cancel context.CancelFunc
 
@@ -71,6 +74,7 @@ var _ = BeforeSuite(func() {
 	cfg, err := testEnv.Start()
 	Expect(err).NotTo(HaveOccurred())
 	Expect(cfg).NotTo(BeNil())
+	testEnvStarted = true
 
 	scheme := runtime.NewScheme()
 
@@ -124,8 +128,13 @@ var _ = BeforeSuite(func() {
 })
 
 var _ = AfterSuite(func() {
-	cancel()
+	if cancel != nil {
+		cancel()
+	}
 	By("tearing down the test environment")
+	if testEnv == nil || !testEnvStarted {
+		return
+	}
 	err := testEnv.Stop()
 	Expect(err).NotTo(HaveOccurred())
 })
@@ -145,3 +154,28 @@ func randomStringWithCharset(length int, charset string) string {
 func randomString(length int) string {
 	return randomStringWithCharset(length, charset)
 }
+
+var _ = Describe("CNPool upgrade", func() {
+	It("preserves a legacy template and defaults only the enabled worker", func() {
+		pool := &v1alpha1.CNPool{}
+		pool.Namespace = "default"
+		pool.GenerateName = "legacy-"
+		pool.Spec.Template.Image = "matrixone:1.2.0"
+		pool.Spec.Template.SemanticVersion = ptrString("1.2.0")
+		pool.Spec.Template.Resources.Limits = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")}
+		pool.Spec.Deps.ExternalLogSet = &v1alpha1.ExternalLogSet{HAKeeperEndpoint: "log:32001"}
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		defer func() { Expect(k8sClient.Delete(ctx, pool)).To(Succeed()) }()
+		Expect(pool.Spec.Template.Overlay).To(BeNil())
+		before := pool.Spec.Template.DeepCopy()
+		pool.Annotations = map[string]string{"upgrade": "true"}
+		Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+		Expect(pool.Spec.Template).To(Equal(*before))
+		pool.Spec.Template.UDFWorker = webhookTestPolicy()
+		pool.Spec.Template.UDFWorker.Worker.Port = 0
+		Expect(k8sClient.Update(ctx, pool)).To(Succeed())
+		Expect(int(pool.Spec.Template.UDFWorker.Worker.Port)).To(Equal(int(v1alpha1.ContainerUDFWorkerDefaultPort)))
+		pool.Spec.Template.UDFWorker.Worker.Image = "invalid"
+		Expect(k8sClient.Update(ctx, pool)).To(MatchError(ContainSubstring("spec.template.udfWorker.worker.image")))
+	})
+})

@@ -16,9 +16,14 @@ package cnset
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"time"
+
+	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/matrixorigin/matrixone-operator/api/features"
 	"github.com/matrixorigin/matrixone-operator/pkg/controllers/logset"
@@ -26,7 +31,9 @@ import (
 	"github.com/openkruise/kruise-api/apps/pub"
 	kruisev1alpha1 "github.com/openkruise/kruise-api/apps/v1alpha1"
 	kruise "github.com/openkruise/kruise-api/apps/v1beta1"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/pointer"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	"github.com/go-errors/errors"
 	recon "github.com/matrixorigin/controller-runtime/pkg/reconciler"
@@ -36,6 +43,7 @@ import (
 	"github.com/samber/lo"
 	"go.uber.org/multierr"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -45,6 +53,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -57,7 +66,17 @@ const (
 	cloneSetForceSpecifiedDelete = "apps.kruise.io/force-specified-delete"
 )
 
-type Actor struct{}
+type Actor struct {
+	expiryQueue workqueue.DelayingInterface
+}
+
+// The controller initializes sources before starting its reconcile workers.
+// Reuse its delaying queue so a silent CNStore cannot leave a Ready observation
+// published indefinitely. The controller owns deduplication and shutdown.
+func (c *Actor) startExpiryWatch(_ context.Context, _ handler.EventHandler, q workqueue.RateLimitingInterface, _ ...predicate.Predicate) error {
+	c.expiryQueue = q
+	return nil
+}
 
 var _ recon.Actor[*v1alpha1.CNSet] = &Actor{}
 
@@ -75,12 +94,20 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 	cn := ctx.Obj
 
 	ctx.Log.Info("observe cnset", "name", cn.Name, "operatorVersion", cn.Spec.GetOperatorVersion())
+	if err := validateUDFWorkerRendering(cn); err != nil {
+		return nil, err
+	}
 	cs := &kruisev1alpha1.CloneSet{}
 	err, foundCs := util.IsFound(ctx.Get(client.ObjectKey{Namespace: cn.Namespace, Name: setName(cn)}, cs))
 	if err != nil {
 		return nil, errors.WrapPrefix(err, "get cn clonset", 0)
 	}
 	if !foundCs {
+		// Also converge a stale controller-owned NetworkPolicy when a previous
+		// rollout removed the CloneSet before the CNSet object was finalized.
+		if err := c.syncUDFWorkerNetworkPolicy(ctx); err != nil {
+			return nil, errors.WrapPrefix(err, "sync UDF worker network policy", 0)
+		}
 		return c.Create, nil
 	}
 
@@ -102,6 +129,16 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 	if err := c.syncMetricService(ctx, cs.Spec.Template.Labels); err != nil {
 		return nil, errors.WrapPrefix(err, "sync metric service", 0)
 	}
+	// Keep the ingress baseline in place while an enabled Worker is rendered.
+	// When disabling Python, deletion is intentionally deferred until after the
+	// CloneSet template has converged and all old Worker Pods have disappeared.
+	// This prevents a stale same-Pod Worker from being exposed during the
+	// disable rollout.
+	if cn.Spec.UDFWorker.IsEnabled() {
+		if err := c.syncUDFWorkerNetworkPolicy(ctx); err != nil {
+			return nil, errors.WrapPrefix(err, "sync UDF worker network policy", 0)
+		}
+	}
 
 	// diff desired cloneset and determine whether should an update be invoked
 	origin := cs.DeepCopy()
@@ -118,9 +155,7 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 			inplaceMutated.Spec.ScaleStrategy = cs.Spec.ScaleStrategy
 			inplaceMutated.Spec.UpdateStrategy = cs.Spec.UpdateStrategy
 			inplaceMutated.Spec.Lifecycle = cs.Spec.Lifecycle
-			inplaceMutated.Spec.Template.ObjectMeta.Labels = cs.Spec.Template.ObjectMeta.Labels
-			inplaceMutated.Spec.Template.ObjectMeta.Annotations = cs.Spec.Template.ObjectMeta.Annotations
-
+			syncPausedTemplateMeta(&inplaceMutated.Spec.Template, &cs.Spec.Template)
 			inplaceMutated.Labels = cs.Labels
 			inplaceMutated.Annotations = cs.Annotations
 			if !equality.Semantic.DeepEqual(inplaceMutated, origin) {
@@ -130,6 +165,13 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 			return c.with(cs).Update, nil
 		}
 	}
+	if !cn.Spec.UDFWorker.IsEnabled() {
+		if err := c.syncUDFWorkerNetworkPolicy(ctx); err != nil {
+			return nil, errors.WrapPrefix(err, "remove UDF worker network policy", 0)
+		}
+	}
+	// Status must reflect the persisted template, including during a paused rollout.
+	cs = origin
 	// calculate status
 	var stores []v1alpha1.CNStore
 	podList := &corev1.PodList{}
@@ -156,6 +198,14 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 	cn.Status.Replicas = cs.Status.Replicas
 	cn.Status.ReadyReplicas = cs.Status.ReadyReplicas
 	cn.Status.LabelSelector = cs.Status.LabelSelector
+	configReady, err := c.udfWorkerConfigReady(ctx, cs)
+	if err != nil {
+		return nil, errors.WrapPrefix(err, "check UDF worker config", 0)
+	}
+	expires := syncUDFWorkerStatusWithPods(cn, cs, podList.Items, configReady)
+	if c.expiryQueue != nil && !expires.IsZero() {
+		c.expiryQueue.AddAfter(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cn)}, time.Until(expires))
+	}
 	// sync status from cloneset
 	if cs.Status.ReadyReplicas >= cn.Spec.Replicas {
 		setReady(cn)
@@ -184,7 +234,7 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 
 	if recon.IsReady(&cn.Status.ConditionalStatus) {
 		cn.Status.Host = fmt.Sprintf("%s.%s", svc.Name, svc.Namespace)
-		cn.Status.Port = CNSQLPort
+		cn.Status.Port = int(CNSQLPort)
 		if cs.Status.UpdatedReadyReplicas >= cn.Spec.Replicas {
 			// CN ready and updated, reconciliation complete
 			return nil, nil
@@ -192,6 +242,44 @@ func (c *Actor) Observe(ctx *recon.Context[*v1alpha1.CNSet]) (recon.Action[*v1al
 	}
 
 	return nil, recon.ErrReSync("cnset is not ready or synced", reSyncAfter)
+}
+
+func (c *Actor) udfWorkerConfigReady(ctx *recon.Context[*v1alpha1.CNSet], cs *kruisev1alpha1.CloneSet) (bool, error) {
+	if ctx.Obj.Spec.UDFWorker == nil || !ctx.Obj.Spec.UDFWorker.Enabled || cs == nil ||
+		cs.Status.ObservedGeneration < cs.Generation || cs.Status.ReadyReplicas < ctx.Obj.Spec.Replicas || cs.Status.UpdatedReadyReplicas < ctx.Obj.Spec.Replicas {
+		return false, nil
+	}
+	if !hasAuthoritativeUDFWorker(ctx.Obj.Spec.UDFWorker, cs) {
+		return false, nil
+	}
+	configSuffix := ""
+	if v1alpha1.GateInplaceConfigmapUpdate.Enabled(ctx.Obj.Spec.GetOperatorVersion()) {
+		configSuffix = cs.Spec.Template.Annotations[common.ConfigSuffixAnno]
+		if configSuffix == "" {
+			return false, nil
+		}
+	}
+	for _, volume := range cs.Spec.Template.Spec.Volumes {
+		if volume.Name != common.ConfigVolume || volume.ConfigMap == nil || volume.ConfigMap.Name == "" {
+			continue
+		}
+		cm := &corev1.ConfigMap{}
+		if err := ctx.Get(client.ObjectKey{Namespace: ctx.Obj.Namespace, Name: volume.ConfigMap.Name}, cm); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !metav1.IsControlledBy(cm, ctx.Obj) {
+			return false, nil
+		}
+		configKey := common.ConfigFile
+		if configSuffix != "" {
+			configKey = fmt.Sprintf("%s-%s", common.ConfigFile, configSuffix)
+		}
+		return hasExpectedUDFWorkerConfig(cm, configKey, ctx.Obj.Spec.UDFWorker), nil
+	}
+	return false, nil
 }
 
 // syncMetricService reconciles a dedicated ClusterIP Service exposing the CN metrics port,
@@ -273,7 +361,6 @@ func (c *Actor) Finalize(ctx *recon.Context[*v1alpha1.CNSet]) (bool, error) {
 			return false, err
 		}
 	}
-
 	objs := []client.Object{&kruisev1alpha1.CloneSet{ObjectMeta: metav1.ObjectMeta{
 		Name: setName(cn),
 	}}, &corev1.Service{ObjectMeta: metav1.ObjectMeta{
@@ -296,6 +383,21 @@ func (c *Actor) Finalize(ctx *recon.Context[*v1alpha1.CNSet]) (bool, error) {
 			return false, nil
 		}
 	}
+	// Only the legacy isolation anchor depends on the last live Pod.
+	np := &networkingv1.NetworkPolicy{}
+	if exists, err := ctx.Exist(client.ObjectKey{Namespace: cn.Namespace, Name: udfWorkerNetworkPolicyName(cn)}, np); err != nil {
+		return false, err
+	} else if exists && metav1.IsControlledBy(np, cn) {
+		if live, err := c.hasLiveCNPods(ctx); err != nil || live {
+			return false, err
+		}
+		if err := deleteOwnedUDFWorkerNetworkPolicy(ctx); err != nil {
+			return false, err
+		}
+		if exists, err := ctx.Exist(client.ObjectKeyFromObject(np), np); err != nil || exists {
+			return false, err
+		}
+	}
 	if features.DefaultFeatureGate.Enabled(features.S3Reclaim) && cn.Deps.LogSet != nil {
 		err := v1alpha1.RemoveBucketFinalizer(ctx.Context, ctx.Client, cn.Deps.LogSet.ObjectMeta, utils.MakeHashFinalizer(v1alpha1.BucketCNFinalizerPrefix, cn))
 		if err != nil {
@@ -310,7 +412,7 @@ func waitAllCNDrained(ctx *recon.Context[*v1alpha1.CNSet]) (bool, error) {
 	// scale CNSet to zero and then delete the CNSet to ensure gracefulness
 	cs := &kruisev1alpha1.CloneSet{ObjectMeta: metav1.ObjectMeta{
 		Namespace: cn.Namespace,
-		Name:      cn.Name,
+		Name:      setName(cn),
 	}}
 	if err := ctx.Get(client.ObjectKeyFromObject(cs), cs); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -344,13 +446,22 @@ func (c *Actor) Create(ctx *recon.Context[*v1alpha1.CNSet]) error {
 		return errors.WrapPrefix(err, "sync clone set", 0)
 	}
 	syncPersistentVolumeClaim(cn, cnSet)
+	// Render and persist the complete CN template before creating the
+	// controller-owned NetworkPolicy. syncCloneSet only prepares the template
+	// and ConfigMap; no worker Pod can start before the CloneSet is created, so
+	// this ordering avoids leaving a policy behind when rendering fails while
+	// still establishing the policy before the first Python-enabled Pod.
+	if err := c.syncUDFWorkerNetworkPolicy(ctx); err != nil {
+		return errors.WrapPrefix(err, "sync UDF worker network policy", 0)
+	}
 
 	// create all resources
-	err := lo.Reduce[client.Object, error]([]client.Object{
+	objects := []client.Object{
 		hSvc,
 		svc,
 		cnSet,
-	}, func(errs error, o client.Object, _ int) error {
+	}
+	err := lo.Reduce[client.Object, error](objects, func(errs error, o client.Object, _ int) error {
 		err := ctx.CreateOwned(o)
 		return multierr.Append(errs, util.Ignore(apierrors.IsAlreadyExists, err))
 	}, nil)
@@ -364,16 +475,112 @@ func (c *Actor) Create(ctx *recon.Context[*v1alpha1.CNSet]) error {
 func (c *Actor) Reconcile(mgr manager.Manager) error {
 	err := recon.Setup[*v1alpha1.CNSet](&v1alpha1.CNSet{}, "cnset", mgr, c,
 		recon.WithBuildFn(func(b *builder.Builder) {
-			b.Owns(&kruisev1alpha1.CloneSet{}).
+			b.WatchesRawSource(source.Func(c.startExpiryWatch), &handler.EnqueueRequestForObject{}).
+				Owns(&kruisev1alpha1.CloneSet{}).
 				Owns(&corev1.Service{}).
+				Owns(&networkingv1.NetworkPolicy{}).
 				Watches(&kruise.StatefulSet{}, handler.EnqueueRequestsFromMapFunc(requestsForLogSetStatefulSet(mgr.GetClient())),
-					builder.WithPredicates(common.LogSetReserveOrdinalsChangedPredicate()))
+					builder.WithPredicates(common.LogSetReserveOrdinalsChangedPredicate())).
+				Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(requestsForCNSetPod),
+					builder.WithPredicates(cnPodPredicate()))
 		}))
 	if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// Keep lifecycle and pool metadata moving during a paused rollout, but
+// never stamp a pending worker or config identity onto the installed PodSpec.
+func syncPausedTemplateMeta(current, desired *corev1.PodTemplateSpec) {
+	labels, annotations := maps.Clone(desired.Labels), maps.Clone(desired.Annotations)
+	if !equality.Semantic.DeepEqual(current.Spec, desired.Spec) {
+		preserve := func(dst, src map[string]string, key string) map[string]string {
+			if v, ok := src[key]; ok {
+				if dst == nil {
+					dst = map[string]string{}
+				}
+				dst[key] = v
+			} else {
+				delete(dst, key)
+			}
+			return dst
+		}
+		labels = preserve(labels, current.Labels, v1alpha1.UDFWorkerEnabledLabel)
+		for _, k := range []string{v1alpha1.UDFWorkerGenerationAnno, common.ConfigSuffixAnno} {
+			annotations = preserve(annotations, current.Annotations, k)
+		}
+	}
+	current.Labels, current.Annotations = labels, annotations
+}
+
+func cnPodPredicate() predicate.Funcs {
+	p := predicate.NewPredicateFuncs(isCNSetPod)
+	p.UpdateFunc = func(e event.UpdateEvent) bool {
+		a, b := isCNSetPod(e.ObjectOld), isCNSetPod(e.ObjectNew)
+		if !a || !b {
+			return a != b
+		}
+		old, cur := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
+		if old.UID != cur.UID || old.Status.Phase != cur.Status.Phase || !old.DeletionTimestamp.Equal(cur.DeletionTimestamp) ||
+			!equality.Semantic.DeepEqual(old.Status.ContainerStatuses, cur.Status.ContainerStatuses) ||
+			!equality.Semantic.DeepEqual(old.Finalizers, cur.Finalizers) {
+			return true
+		}
+		for _, k := range []string{common.InstanceLabelKey, v1alpha1.UDFWorkerEnabledLabel, common.CNUUIDLabelKey} {
+			if old.Labels[k] != cur.Labels[k] {
+				return true
+			}
+		}
+		for _, k := range []string{common.CNStateAnno, v1alpha1.UDFWorkerGenerationAnno} {
+			if old.Annotations[k] != cur.Annotations[k] {
+				return true
+			}
+		}
+		before, after := old.Annotations[v1alpha1.UDFWorkerStatusAnno], cur.Annotations[v1alpha1.UDFWorkerStatusAnno]
+		if before == after {
+			return false
+		}
+		// Expiry is checked independently by the delayed queue.
+		var x, y v1alpha1.UDFWorkerPodStatus
+		if len(before) > v1alpha1.UDFWorkerStatusMaxAnnotationBytes || len(after) > v1alpha1.UDFWorkerStatusMaxAnnotationBytes {
+			return true
+		}
+		if json.Unmarshal([]byte(before), &x) != nil || json.Unmarshal([]byte(after), &y) != nil {
+			return true
+		}
+		for _, stamp := range []metav1.Time{x.ObservedAt, y.ObservedAt} {
+			if age := time.Since(stamp.Time); age >= udfWorkerStatusMaxAge || age < -udfWorkerStatusMaxFutureSkew {
+				return true
+			}
+		}
+		if workerProcessesMatchObservation(old, x.ObservedAt.Time) != workerProcessesMatchObservation(cur, y.ObservedAt.Time) {
+			return true
+		}
+		x.ObservedAt = y.ObservedAt
+		return !equality.Semantic.DeepEqual(x, y)
+	}
+	return p
+}
+
+func isCNSetPod(object client.Object) bool {
+	pod, ok := object.(*corev1.Pod)
+	if !ok || pod.Labels == nil {
+		return false
+	}
+	return pod.Labels[common.ComponentLabelKey] == "CNSet" &&
+		pod.Labels[common.InstanceLabelKey] != ""
+}
+
+func requestsForCNSetPod(_ context.Context, object client.Object) []reconcile.Request {
+	if !isCNSetPod(object) {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: client.ObjectKey{
+		Namespace: object.GetNamespace(),
+		Name:      object.GetLabels()[common.InstanceLabelKey],
+	}}}
 }
 
 func requestsForLogSetStatefulSet(reader client.Reader) handler.MapFunc {
@@ -438,7 +645,9 @@ func syncCloneSet(ctx *recon.Context[*v1alpha1.CNSet], cs *kruisev1alpha1.CloneS
 		return errors.WrapPrefix(err, "sync pod meta", 0)
 	}
 	if ctx.Dep != nil {
-		syncPodSpec(ctx.Obj, cs, ctx.Dep.Deps.LogSet.Spec.SharedStorage)
+		if err := syncPodSpec(ctx.Obj, cs, ctx.Dep.Deps.LogSet.Spec.SharedStorage); err != nil {
+			return err
+		}
 	}
 	if pooling {
 		if cs.Annotations == nil {
@@ -468,10 +677,76 @@ func syncCloneSet(ctx *recon.Context[*v1alpha1.CNSet], cs *kruisev1alpha1.CloneS
 	if err != nil {
 		return err
 	}
+	if err := ensureUDFWorkerConfigOwnership(ctx, cm); err != nil {
+		return err
+	}
 	if v1alpha1.GateInplaceConfigmapUpdate.Enabled(cn.Spec.GetOperatorVersion()) {
 		cs.Spec.Template.Annotations[common.ConfigSuffixAnno] = configSuffix
 	}
 	return common.SyncConfigMap(ctx, &cs.Spec.Template.Spec, cm, cn.Spec.GetOperatorVersion())
+}
+
+func ensureUDFWorkerConfigOwnership(ctx *recon.Context[*v1alpha1.CNSet], desired *corev1.ConfigMap) error {
+	if ctx.Obj.Spec.UDFWorker == nil || !ctx.Obj.Spec.UDFWorker.Enabled || desired == nil {
+		return nil
+	}
+	current := &corev1.ConfigMap{}
+	name := desired.Name
+	if !v1alpha1.GateInplaceConfigmapUpdate.Enabled(ctx.Obj.Spec.GetOperatorVersion()) {
+		var err error
+		name, err = common.LegacyConfigMapName(desired)
+		if err != nil {
+			return err
+		}
+	}
+	key := client.ObjectKey{Namespace: desired.Namespace, Name: name}
+	if err := ctx.Get(key, current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	// Older in-place updates dropped owner references. Only repair a
+	// matching ConfigMap already mounted by this CNSet's own CloneSet.
+	if len(current.OwnerReferences) == 0 && current.DeletionTimestamp == nil && v1alpha1.GateInplaceConfigmapUpdate.Enabled(ctx.Obj.Spec.GetOperatorVersion()) && labels.SelectorFromSet(common.SubResourceLabels(ctx.Obj)).Matches(labels.Set(current.Labels)) {
+		cs := &kruisev1alpha1.CloneSet{}
+		if err := ctx.Get(client.ObjectKey{Namespace: ctx.Obj.Namespace, Name: setName(ctx.Obj)}, cs); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if metav1.IsControlledBy(cs, ctx.Obj) && cs.DeletionTimestamp == nil {
+			for _, v := range cs.Spec.Template.Spec.Volumes {
+				if v.Name == common.ConfigVolume && v.ConfigMap != nil && v.ConfigMap.Name == current.Name {
+					if err := controllerutil.SetControllerReference(ctx.Obj, current, ctx.Client.Scheme()); err != nil {
+						return err
+					}
+					if err := ctx.Update(current); err != nil {
+						return err
+					}
+					// Wait for the informer to reflect ownership before replacing data.
+					return recon.ErrReSync("repaired CN config ownership", time.Second)
+				}
+			}
+		}
+	}
+	if !metav1.IsControlledBy(current, ctx.Obj) {
+		return errors.Errorf("UDFWorkerConfigMapNameConflict: %s/%s is not controlled by CNSet %s", current.Namespace, current.Name, ctx.Obj.Name)
+	}
+	return nil
+}
+
+func deleteOwnedUDFWorkerNetworkPolicy(ctx *recon.Context[*v1alpha1.CNSet]) error {
+	current := &networkingv1.NetworkPolicy{}
+	key := client.ObjectKey{Namespace: ctx.Obj.Namespace, Name: udfWorkerNetworkPolicyName(ctx.Obj)}
+	if err := ctx.Get(key, current); err != nil {
+		return util.Ignore(apierrors.IsNotFound, err)
+	}
+	if !metav1.IsControlledBy(current, ctx.Obj) {
+		// A deterministic name collision must never allow the CNSet controller
+		// to delete a policy it did not create. Platform policies stay untouched.
+		ctx.Log.Info("leave unowned UDF worker NetworkPolicy in place", "networkPolicy", key)
+		return nil
+	}
+	return util.Ignore(apierrors.IsNotFound, ctx.Delete(current, client.Preconditions{UID: &current.UID, ResourceVersion: &current.ResourceVersion}))
 }
 
 // fetchLogSetReservedOrdinals fetches the kruise StatefulSet that backs the given LogSet and

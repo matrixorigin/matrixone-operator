@@ -17,6 +17,8 @@ package webhook
 import (
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
+
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/conversion"
@@ -54,13 +56,16 @@ func validateMainContainer(c *v1alpha1.MainContainer, parent *field.Path) field.
 		errs = append(errs, field.Invalid(parent.Child("image"), c.Image, "image must be set"))
 	}
 	// validate Resources
-	errs = append(errs, validateWithConvert(&c.Resources, parent.Child("resources"),
+	errs = append(errs, validateResources(&c.Resources, parent.Child("resources"))...)
+	return errs
+}
+
+func validateResources(resources *corev1.ResourceRequirements, path *field.Path) field.ErrorList {
+	return validateWithConvert(resources, path,
 		apiscorev1.Convert_v1_ResourceRequirements_To_core_ResourceRequirements,
 		func(rrs *core.ResourceRequirements, path *field.Path) field.ErrorList {
 			return corevalidation.ValidateResourceRequirements(rrs, makeClaimNameSet(rrs.Claims), path, corevalidation.PodValidationOptions{})
-		})...)
-
-	return errs
+		})
 }
 
 func validateVolume(v *v1alpha1.Volume, parent *field.Path) field.ErrorList {

@@ -18,11 +18,13 @@ import (
 	"context"
 	stderrors "errors"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
 	reconfake "github.com/matrixorigin/controller-runtime/pkg/fake"
 	"github.com/matrixorigin/matrixone-operator/api/core/v1alpha1"
+	"github.com/matrixorigin/matrixone-operator/pkg/controllers/common"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -318,6 +320,63 @@ func Test_transferPodOwnership_removesLabelsNotManagedByTarget(t *testing.T) {
 	g.Expect(updatedPod.Labels).NotTo(HaveKey(v1alpha1.ClaimSetNameLabel))
 	g.Expect(updatedPod.Labels).NotTo(HaveKey(v1alpha1.PodOwnerNameLabel))
 	g.Expect(updatedPod.Labels).NotTo(HaveKey("source-only"))
+}
+
+func Test_transferPodOwnership_rejectsPythonEnabledPod(t *testing.T) {
+	storedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "python-cn",
+			Namespace: "default",
+			Labels: map[string]string{
+				v1alpha1.UDFWorkerEnabledLabel: v1alpha1.UDFWorkerEnabledValue,
+			},
+		},
+	}
+	from := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "from", Namespace: "default"}}
+	to := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "to", Namespace: "default"}}
+	cli := newFakeClient(storedPod)
+	if err := transferPodOwnership(&fakeKubeClient{cli}, storedPod, from, to); err == nil || !strings.Contains(err.Error(), "Python-enabled") {
+		t.Fatalf("transferPodOwnership error = %v, want Python-enabled rejection", err)
+	}
+}
+
+func TestIsUDFWorkerPod(t *testing.T) {
+	if !isUDFWorkerPod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+		v1alpha1.UDFWorkerEnabledLabel: v1alpha1.UDFWorkerEnabledValue,
+	}}}) {
+		t.Fatal("Python-enabled marker was not recognized")
+	}
+	if isUDFWorkerPod(&corev1.Pod{}) {
+		t.Fatal("unmarked Pod was treated as Python-enabled")
+	}
+	if !isUDFWorkerPod(&corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: v1alpha1.ContainerUDFWorker}}}}) {
+		t.Fatal("Worker container was not treated as Python-enabled after marker removal")
+	}
+}
+
+func TestActorIsUDFWorkerPodFallsBackToCNSetPolicy(t *testing.T) {
+	policy := &v1alpha1.UDFWorkerPolicy{Enabled: true}
+	cn := &v1alpha1.CNSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "cn", Namespace: "ns"},
+		Spec:       v1alpha1.CNSetSpec{ConfigThatChangeCNSpec: v1alpha1.ConfigThatChangeCNSpec{UDFWorker: policy}},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "pod",
+		Namespace: "ns",
+		Labels: map[string]string{
+			common.InstanceLabelKey: cn.Name,
+		},
+	}}
+	claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "ns"}}
+	cli := newFakeClient(cn)
+	ctx := reconfake.NewContext(claim, cli, nil)
+	got, err := (&Actor{}).isUDFWorkerPod(ctx, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got {
+		t.Fatal("CNSet policy should identify an unmarked Python-enabled Pod")
+	}
 }
 
 func Test_Finalize_rejectsAmbiguousOwnershipTransfer(t *testing.T) {
@@ -665,4 +724,62 @@ func TestSourceDrainRequiresLiveOwnership(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 	_, err = actor.sourceReassigned(ctx, src)
 	g.Expect(err).To(HaveOccurred())
+}
+
+func TestPythonWorkerSourceReservations(t *testing.T) {
+	for _, tc := range []string{"source", "marked", "released", "worker-not-ready"} {
+		t.Run(tc, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+			old := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "old", Namespace: "test"}}
+			old.Spec.PodName = "dst"
+			claim := &v1alpha1.CNClaim{ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "test"}}
+			claim.Spec.PoolName = "pool"
+			claim.Spec.Selector = &metav1.LabelSelector{}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "src", UID: "src", Namespace: "test", Labels: map[string]string{
+				v1alpha1.PoolNameLabel: "pool", v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseIdle,
+				v1alpha1.UDFWorkerEnabledLabel: v1alpha1.UDFWorkerEnabledValue,
+			}}}
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: v1alpha1.ContainerUDFWorker, Ready: tc != "worker-not-ready", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+			if tc == "source" {
+				old.Spec.SourcePod = &v1alpha1.ClaimPodRef{PodName: pod.Name}
+			}
+			if tc == "marked" {
+				pod.Labels["matrixone.cloud/migration-requested"] = "y"
+			}
+			cli := newFakeClient(old, claim, pod)
+			got, err := (&Actor{}).selectCN(reconfake.NewContext(claim, cli, nil), nil)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(got != nil).To(Equal(tc == "released"))
+		})
+	}
+}
+
+func TestNamedPythonPodBinding(t *testing.T) {
+	claim := &v1alpha1.CNClaim{}
+	claim.Name = "new"
+	ctx := reconfake.NewContext(claim, newFakeClient(claim), nil)
+	pod := &corev1.Pod{}
+	pod.Labels = map[string]string{v1alpha1.UDFWorkerEnabledLabel: v1alpha1.UDFWorkerEnabledValue, v1alpha1.CNPodPhaseLabel: v1alpha1.CNPodPhaseIdle}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: v1alpha1.ContainerUDFWorker, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.Pod)
+		want   bool
+	}{
+		{"fresh", func(*corev1.Pod) {}, true},
+		{"bound", func(p *corev1.Pod) { p.Labels[v1alpha1.PodClaimedByLabel] = "old" }, false},
+		{"used", func(p *corev1.Pod) { p.Labels[v1alpha1.PodLastOwnerLabel] = "" }, false},
+		{"reclaim", func(p *corev1.Pod) { p.Annotations = map[string]string{v1alpha1.DeleteOnReclaimAnno: "y"} }, false},
+		{"draining", func(p *corev1.Pod) { p.Labels[v1alpha1.CNPodPhaseLabel] = v1alpha1.CNPodPhaseDraining }, false},
+		{"starting", func(p *corev1.Pod) { p.Status.ContainerStatuses[0].Ready = false }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pod.DeepCopy()
+			tc.mutate(p)
+			ok, err := (&Actor{}).canBind(ctx, p)
+			if err != nil || ok != tc.want {
+				t.Fatalf("canBind=%t, err=%v", ok, err)
+			}
+		})
+	}
 }
